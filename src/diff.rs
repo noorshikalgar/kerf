@@ -11,10 +11,10 @@ const INTRALINE_MAX: usize = 1_000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Row {
-    /// `@@ -a,b +c,d @@ context`, hunk index.
-    Hunk(usize),
-    /// Collapsed unchanged lines between hunks (or before the first / after the last).
-    Gap { hidden: u32 },
+    /// Note shown on top of a file that has no changed line.
+    Note,
+    /// Collapsed unchanged lines before hunk `hunk`, or after the last one (`None`).
+    Gap { hidden: u32, hunk: Option<usize> },
     /// Unified row: index into `FileDiff::lines`.
     Line { idx: usize, emph: Vec<Range<usize>> },
     /// Split row: left (old) and right (new) cells.
@@ -37,27 +37,52 @@ pub enum Layout {
 
 pub struct Rows {
     pub rows: Vec<Row>,
-    /// Row index of each hunk header, for `n`/`p` navigation and scrollbar markers.
-    pub hunk_rows: Vec<usize>,
+    /// First row of each run of changed lines, for `n` / `p` and "change 2 of 5".
+    pub changes: Vec<usize>,
+}
+
+/// Is any side of this row an added or removed line?
+pub fn is_changed(diff: &FileDiff, row: &Row) -> bool {
+    let hot = |i: usize| diff.lines[i].kind != LineKind::Context;
+    match row {
+        Row::Line { idx, .. } => hot(*idx),
+        Row::Pair { left, right } => [left, right].into_iter().flatten().any(|c| hot(c.idx)),
+        Row::Note | Row::Gap { .. } => false,
+    }
 }
 
 pub fn build(diff: &FileDiff, layout: Layout) -> Rows {
-    let mut rows = Vec::with_capacity(diff.lines.len() + diff.hunks.len() * 2);
-    let mut hunk_rows = Vec::with_capacity(diff.hunks.len());
+    let mut rows = Vec::with_capacity(diff.lines.len() + diff.hunks.len() + 1);
+    if diff.unchanged.is_some() {
+        rows.push(Row::Note);
+    }
     let mut prev_old_end: u32 = 1;
     for (h_idx, hunk) in diff.hunks.iter().enumerate() {
         let start = hunk.old_start.max(1);
         let hidden = if hunk.old_lines == 0 && hunk.old_start == 0 { 0 } else { start.saturating_sub(prev_old_end) };
         if hidden > 0 {
-            rows.push(Row::Gap { hidden });
+            rows.push(Row::Gap { hidden, hunk: Some(h_idx) });
         }
-        hunk_rows.push(rows.len());
-        rows.push(Row::Hunk(h_idx));
         let lines = hunk.first_line..hunk.first_line + hunk.line_count;
         emit_hunk(diff, lines, layout, &mut rows);
         prev_old_end = hunk.old_start + hunk.old_lines;
     }
-    Rows { rows, hunk_rows }
+    if let Some(h) = diff.hunks.last().filter(|h| h.new_lines > 0) {
+        let hidden = (diff.total_lines as u32).saturating_sub(h.new_start + h.new_lines - 1);
+        if hidden > 0 {
+            rows.push(Row::Gap { hidden, hunk: None });
+        }
+    }
+    let mut changes = Vec::new();
+    let mut before = false;
+    for (i, row) in rows.iter().enumerate() {
+        let hot = is_changed(diff, row);
+        if hot && !before {
+            changes.push(i);
+        }
+        before = hot;
+    }
+    Rows { rows, changes }
 }
 
 fn emit_hunk(diff: &FileDiff, lines: Range<usize>, layout: Layout, rows: &mut Vec<Row>) {
@@ -265,7 +290,7 @@ pub fn wrap_rows(fd: &FileDiff, rows: &Rows, cols: usize) -> Wrapped {
                 let r = right.as_ref().map(|c| segs(c.idx)).unwrap_or(1);
                 l.max(r)
             }
-            Row::Hunk(_) | Row::Gap { .. } => 1,
+            Row::Note | Row::Gap { .. } => 1,
         };
         map.extend((0..n).map(|seg| (i as u32, seg as u32)));
     }
@@ -365,14 +390,15 @@ mod tests {
     }
 
     #[test]
-    fn unified_rows_have_leading_gap_hunk_and_lines() {
+    fn unified_rows_have_gaps_around_the_lines() {
         let r = build(&sample(), Layout::Unified);
-        assert_eq!(r.rows[0], Row::Gap { hidden: 9 });
-        assert_eq!(r.rows[1], Row::Hunk(0));
-        assert_eq!(r.hunk_rows, [1]);
-        assert_eq!(r.rows.len(), 2 + 5);
+        assert_eq!(r.rows[0], Row::Gap { hidden: 9, hunk: Some(0) });
+        // The file has 13 lines and the hunk ends at 12.
+        assert_eq!(r.rows[6], Row::Gap { hidden: 1, hunk: None });
+        assert_eq!(r.rows.len(), 1 + 5 + 1);
+        assert_eq!(r.changes, [2], "one run of changed lines, starting at the first removal");
         // first removal paired with the addition gets word emphasis
-        match &r.rows[3] {
+        match &r.rows[2] {
             Row::Line { idx: 1, emph } => assert!(!emph.is_empty()),
             other => panic!("{other:?}"),
         }
@@ -398,11 +424,11 @@ mod tests {
         let rows = build(&d, Layout::Unified);
         let w = wrap_rows(&d, &rows, 4);
         // Word wrap at 4 cols: "let a = 1;" → "let ", "a = ", "1;" (3); "let a = 10;" → 3
-        assert_eq!(w.segments(2), 1);
-        assert_eq!(w.segments(3), 3);
-        assert_eq!(w.map.len(), 1 + 1 + 1 + 3 + 3 + 3 + 1);
+        assert_eq!(w.segments(1), 1);
+        assert_eq!(w.segments(2), 3);
+        assert_eq!(w.map.len(), 1 + 1 + 3 + 3 + 3 + 1 + 1);
         assert_eq!(*w.starts.last().unwrap(), w.map.len());
-        assert_eq!(w.map[w.starts[3] + 2], (3, 2));
+        assert_eq!(w.map[w.starts[2] + 2], (2, 2));
     }
 
     #[test]

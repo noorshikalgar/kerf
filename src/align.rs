@@ -51,6 +51,21 @@ impl Aligned {
         out
     }
     /// Runs of changed view rows: (first row, count). For the minimap.
+    /// Rows of every change: lines that stand together count as one.
+    pub fn changes(&self) -> Vec<Range<usize>> {
+        let mut out: Vec<Range<usize>> = Vec::new();
+        for (i, (l, r)) in self.left.iter().zip(&self.right).enumerate() {
+            if l.kind == RowKind::Same && r.kind == RowKind::Same {
+                continue;
+            }
+            match out.last_mut() {
+                Some(c) if c.end == i => c.end = i + 1,
+                _ => out.push(i..i + 1),
+            }
+        }
+        out
+    }
+
     pub fn change_blocks(&self) -> Vec<(usize, usize, bool)> {
         let mut out: Vec<(usize, usize, bool)> = Vec::new();
         for i in 0..self.rows() {
@@ -309,6 +324,9 @@ mod tests {
         assert_eq!(Aligned::row_of_line(&a.right, 4), [0, 1, 2, 3]);
         assert_eq!(Aligned::row_of_line(&a.left, 2), [0, 3]);
         assert_eq!(a.change_blocks(), [(1, 2, true)]);
+        assert_eq!(a.changes(), vec![1..3]);
+        let a = align(&v("a\nb\nc\nd\ne"), &v("x\nb\nc\ne\nf"), false);
+        assert_eq!(a.changes().len(), 3, "changed, removed, added");
     }
 
     #[test]

@@ -1,1167 +1,441 @@
-//! Sidebar: repo, range bar, tabs and the virtualized file / commit list. Also titlebar + status bar.
+//! The two boxes on the left: files and commits.
 
-use super::app::{Group, Input, Kerf, ListRow, RangeState, RefLook, Tab, Which};
-use super::widgets::{self, age, counts, micro, seg, status_glyph};
-use crate::git::{short_sha, RangeMode};
+use super::app::{CommitRow, Group, Input, Kerf, ListRow, Pane};
+use super::frame::{path_text, typed};
+use super::one_line::one;
+use super::scrollbar::Bar;
+use super::view_list::Part;
+use super::widgets::{self, age, boxed, ch, count_columns, el, link, on_bottom, on_top, on_top_right, plural};
 use crate::theme;
 use gpui::{
-    div, prelude::*, px, uniform_list, AnyElement, Context, HighlightStyle, MouseButton, SharedString, StyledText,
-    Window,
+    div, prelude::*, px, uniform_list, AnyElement, Context, Div, FontWeight, MouseButton, SharedString, Stateful,
 };
 
 impl Kerf {
-    /// Narrow sidebar: drop secondary details (SHAs, ages, badges, ratio bar, long labels).
-    fn compact(&self) -> bool {
-        self.sidebar_w < theme::SIDEBAR_COMPACT
-    }
-
-    pub fn render_titlebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mac = cfg!(target_os = "macos");
-        // Client-side decorations (Linux compositors without server decorations): we are the
-        // titlebar, so draw window controls and handle dragging ourselves.
-        let client_decorated = !mac && matches!(window.window_decorations(), gpui::Decorations::Client { .. });
-        let draggable = mac || client_decorated;
-        let range = match (&self.base, &self.compare) {
-            (Some(b), Some(c)) => format!("{} … {}", self.display_ref(b), self.display_ref(c)),
-            _ => String::new(),
-        };
+    pub fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .id("titlebar")
-            .h(theme::TITLEBAR_H)
-            .flex_none()
-            .flex()
-            .items_center()
-            .pl(px(if mac { 80. } else { 12. }))
-            .pr(px(12.))
-            .gap(px(8.))
-            .bg(theme::abyss())
-            .border_b_1()
-            .border_color(theme::line())
-            .when(draggable, |d| {
-                d.on_mouse_down(MouseButton::Left, move |ev, window, _| {
-                    if ev.click_count == 2 {
-                        if mac {
-                            window.titlebar_double_click();
-                        } else {
-                            window.zoom_window();
-                        }
-                    } else {
-                        window.start_window_move();
-                    }
-                })
-            })
-            // Repository switcher: always reachable, from git or plain-diff mode.
-            .child({
-                let has_repo = self.repo_path.is_some();
-                let nerd = self.nerd();
-                div()
-                    .id("repo-switcher")
-                    .h(px(24.))
-                    .px(px(8.))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .rounded(theme::RADIUS)
-                    .text_size(theme::TEXT_LIST)
-                    .text_color(if has_repo { theme::body() } else { theme::mute() })
-                    .when(self.repo_menu_open, |d| d.bg(theme::slate()).text_color(theme::bone()))
-                    .hover(|s| s.bg(theme::ash()).text_color(theme::bone()))
-                    .cursor_pointer()
-                    .tooltip(|_, cx| cx.new(|_| widgets::Tip("Switch or open a repository  ⌘O")).into())
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.repo_menu_open {
-                            this.close_repo_menu(cx);
-                        } else {
-                            this.open_repo_menu(cx);
-                        }
-                    }))
-                    .child(if has_repo { self.repo_name.clone() } else { "Open Repository".into() })
-                    .child(widgets::chevron(true, nerd))
-            })
-            .when(!range.is_empty(), |d| {
-                d.child(div().text_size(theme::TEXT_LIST).text_color(theme::mute()).child(range))
-            })
-            .child(div().flex_1())
-            .when_some(self.flash.as_ref().map(|f| f.0.clone()), |d, msg| {
-                d.child(div().text_size(theme::TEXT_CONTROL).text_color(theme::frost()).child(msg))
-            })
-            // Buttons swallow mouse-down so the titlebar doesn't start a window drag.
-            .child(
-                seg("tb-new", "New Diff", false, "Paste two texts and diff them  ⌘N")
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, _, cx| this.new_scratch(cx))),
-            )
-            .child(
-                seg("tb-files", "Compare Files", false, "Pick two files and diff them  ⌥⌘N")
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, _, cx| this.prompt_compare_files(cx))),
-            )
-            .when(client_decorated, |d| d.child(window_controls(window)))
-    }
-
-    pub fn render_status(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut left: Vec<AnyElement> = Vec::new();
-        if let (Some(b), Some(c)) = (&self.base, &self.compare) {
-            left.push(div().child(format!("{} … {}", self.display_ref(b), self.display_ref(c))).into_any_element());
-            let unrelated = self.range_data().is_some_and(|d| d.cmp.unrelated());
-            let mode = if unrelated { RangeMode::Compare } else { self.mode };
-            left.push(div().text_color(theme::body()).child(mode.label()).into_any_element());
-        }
-        if let Some(d) = self.range_data() {
-            left.push(div().child(format!("{} files", widgets::thousands(d.changes.len() as u64))).into_any_element());
-            left.push(counts(Some(d.additions), Some(d.deletions)).into_any_element());
-            if d.cmp.unrelated() {
-                left.push(div().text_color(theme::mod_fg()).child("no common ancestor").into_any_element());
-            }
-        }
-        let viewed = self.range_data().map(|d| (self.viewed.len(), d.changes.len()));
-        div()
-            .h(theme::STATUS_H)
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(16.))
-            .px(px(12.))
-            .bg(theme::abyss())
-            .border_t_1()
-            .border_color(theme::line())
-            .text_size(theme::TEXT_MICRO)
-            .text_color(theme::mute())
-            .children(left)
-            .child(div().flex_1())
-            .when_some(viewed.filter(|(_, t)| *t > 0), |d, (v, t)| d.child(format!("{v}/{t} viewed")))
-            .child(if self.layout == crate::diff::Layout::Split { "split" } else { "unified" })
-            .child(if self.ignore_ws { "ws: ignored" } else { "ws: shown" })
-            .when(self.wrap, |d| d.child("wrap"))
-            .child(
-                div()
-                    .id("theme-link")
-                    .px(px(6.))
-                    .rounded(theme::RADIUS)
-                    .text_color(if self.theme_menu_open { theme::frost() } else { theme::body() })
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme::ash()).text_color(theme::bone()))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.theme_menu_open = !this.theme_menu_open;
-                        cx.notify();
-                    }))
-                    .child(theme::current().name()),
-            )
-            .child(
-                div()
-                    .id("shortcuts-link")
-                    .px(px(6.))
-                    .rounded(theme::RADIUS)
-                    .text_color(if self.shortcuts_open { theme::frost() } else { theme::body() })
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme::ash()).text_color(theme::bone()))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.shortcuts_open = !this.shortcuts_open;
-                        cx.notify();
-                    }))
-                    .child("Shortcuts"),
-            )
-    }
-
-    pub fn render_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .w(px(self.sidebar_w))
+            .w(px(self.side_px))
             .flex_none()
             .h_full()
             .flex()
             .flex_col()
-            .bg(theme::abyss())
-            .border_r_1()
-            .border_color(theme::line())
-            .child(self.render_repo_section(cx))
-            .when(self.repo_path.is_some(), |d| {
-                d.child(self.render_range_bar(cx))
-                    .child(self.render_tabs(cx))
-                    .when(self.tab == Tab::Files && self.range_data().is_some(), |d| {
-                        d.child(self.render_list_toolbar(cx))
-                    })
-                    .child(self.render_list(window, cx))
-            })
+            .gap(px(22.))
+            .child(self.render_files(cx))
+            .child(self.render_commits(cx))
     }
 
-    fn render_repo_section(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let has_repo = self.repo_path.is_some();
-        let name = if has_repo { self.repo_name.clone() } else { "No Repository".into() };
-        let path = self.repo_path.as_ref().map(|p| super::scratch::tilde(&p.display().to_string())).unwrap_or_default();
-        let head = self.refs.iter().find(|r| r.is_head).map(|r| r.name.clone());
-        let nerd = self.nerd();
-        div()
-            .flex_none()
-            .px(px(12.))
-            .pt(px(10.))
-            .pb(px(10.))
-            .border_b_1()
-            .border_color(theme::line())
+    /// `[1] files −`: the number key goes to the box, the sign folds it.
+    fn box_title(&self, pane: Pane, label: String, open: bool, cx: &mut Context<Self>) -> Div {
+        let (n, name) = if pane == Pane::Files { ("1", "files") } else { ("2", "commits") };
+        let tip = if open { format!("Fold {name}  {n}") } else { format!("Open {name}  {n}") };
+        on_top()
+            .text_color(if self.pane == pane && open { theme::frost() } else { theme::body() })
             .child(
-                div()
-                    .id("repo")
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .px(px(8.))
-                    .py(px(6.))
-                    .mx(px(-8.))
-                    .rounded(theme::RADIUS)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme::ash()))
-                    .on_click(cx.listener(|this, _, _, cx| this.prompt_open(cx)))
-                    .tooltip(|_, cx| cx.new(|_| widgets::Tip("Open another repository  ⌘O")).into())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .text_size(theme::TEXT_CODE)
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(if has_repo { theme::bone() } else { theme::body() })
-                                    .child(name),
-                            )
-                            .when(self.repo_loading, |d| d.child(widgets::spinner()))
-                            .child(
-                                div()
-                                    .id("close-repo")
-                                    .flex_none()
-                                    .w(px(22.))
-                                    .h(px(22.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(theme::RADIUS)
-                                    .text_color(theme::mute())
-                                    .hover(|s| s.bg(theme::slate()).text_color(theme::bone()))
-                                    .tooltip(|_, cx| cx.new(|_| widgets::Tip("Close repository")).into())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.close_repo(cx);
-                                    }))
-                                    .child(if nerd { "\u{ea76}" } else { "✕" }),
-                            ),
-                    )
-                    .when(has_repo, |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .text_size(theme::TEXT_CONTROL)
-                                .text_color(theme::mute())
-                                .child(
-                                    div()
-                                        .flex_shrink()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .whitespace_nowrap()
-                                        .child(path),
-                                )
-                                .when_some(head, |d, h| {
-                                    d.child(div().flex_none().text_color(theme::faint()).child("·")).child(
-                                        div()
-                                            .flex()
-                                            .flex_none()
-                                            .gap(px(4.))
-                                            .text_color(theme::body())
-                                            .child(
-                                                div()
-                                                    .text_color(theme::add_fg())
-                                                    .child(widgets::ref_icon(RefLook::Branch, nerd)),
-                                            )
-                                            .child(h),
-                                    )
-                                }),
-                        )
-                    }),
+                link(SharedString::from(format!("box-{name}")), label, format!("Arrow keys move here  {n}"))
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_pane(pane, cx))),
             )
-            .when_some(self.repo_error.clone(), |d, e| {
-                d.child(div().mt(px(6.)).text_size(theme::TEXT_CONTROL).text_color(theme::del_fg()).child(e))
-            })
-    }
-
-    /// Two-line picker field: label + shortcut on top, icon + ref (+ subject for commits) + SHA below.
-    fn range_field(&self, which: Which, cx: &mut Context<Self>) -> impl IntoElement {
-        let compact = self.compact();
-        let (label, value, tip) = match which {
-            Which::Base => ("Base", self.base.clone(), "Pick base — branch, tag or commit  ⌘1"),
-            Which::Compare => ("Compare", self.compare.clone(), "Pick compare — branch, tag or commit  ⌘2"),
-        };
-        let open = self.picker.as_ref().is_some_and(|p| p.which == which);
-        let d = value.as_deref().map(|v| self.describe(v));
-        let nerd = self.nerd();
-        div()
-            .id(SharedString::from(format!("field-{label}")))
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .px(px(10.))
-            .py(px(6.))
-            .bg(theme::crypt())
-            .border_1()
-            .border_color(if open { theme::frost() } else { theme::line_hi() })
-            .rounded(theme::RADIUS)
-            .cursor_pointer()
-            .hover(|s| s.border_color(theme::mute()))
-            .on_click(cx.listener(move |this, _, _, cx| this.open_picker(which, cx)))
-            .tooltip(move |_, cx| cx.new(|_| widgets::Tip(tip)).into())
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .child(micro(label))
-                    .child(div().flex_1())
-                    .child(widgets::chevron(true, nerd).ml(px(4.))),
+                link(SharedString::from(format!("fold-{name}")), if open { "−" } else { "+" }, tip)
+                    .px(px(6.))
+                    .text_color(theme::mute())
+                    .on_click(cx.listener(move |this, _, _, cx| this.fold_box(pane, cx))),
             )
-            .child(match d {
-                None => div().text_size(theme::TEXT_LIST).text_color(theme::mute()).child("Pick a branch or commit…"),
-                Some(d) => div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .text_size(theme::TEXT_LIST)
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(widgets::ref_icon_color(d.look))
-                            .child(widgets::ref_icon(d.look, nerd)),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .max_w(px(if d.subject.is_some() { 80. } else { 400. }))
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme::bone())
-                            .child(d.name.clone()),
-                    )
-                    .when_some(d.subject.clone(), |x, subj| {
-                        x.child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .text_color(theme::body())
-                                .child(subj),
-                        )
-                    })
-                    .when(d.subject.is_none(), |x| x.child(div().flex_1()))
-                    .when_some(d.sha.filter(|_| d.look != RefLook::Commit && !compact), |x, sha| {
-                        x.child(div().flex_none().text_size(theme::TEXT_CONTROL).text_color(theme::mute()).child(sha))
-                    }),
-            })
     }
 
-    /// Collapsible "Comparison" section: what vs what, which view, and the range facts.
-    /// Collapsed it keeps a one-line summary so context is never lost.
-    fn render_range_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let compact = self.compact();
-        let data = self.range_data().cloned();
-        let unrelated = data.as_ref().is_some_and(|d| d.cmp.unrelated());
-        let open = self.range_open;
-        let mode = if unrelated { RangeMode::Compare } else { self.mode };
-        let summary = match (&self.base, &self.compare) {
-            (Some(b), Some(c)) => format!("{} … {} · {}", self.display_ref(b), self.display_ref(c), mode.short()),
-            _ => "Pick base and compare".into(),
+    fn render_files(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let open = !self.persisted.hide.files;
+        let of_commit = self.view_commit.as_ref().map(|v| v.info.short());
+        let label = match &of_commit {
+            Some(sha) => format!("[1] files of {sha}"),
+            None => "[1] files".into(),
         };
-        let pills = || -> Vec<AnyElement> {
-            match (&self.range, &data) {
-                (RangeState::Loading, _) => vec![widgets::spinner().into_any_element()],
-                (_, Some(data)) => vec![
-                    stat_pill(
-                        format!("↑ {}", data.cmp.ahead.len()),
-                        theme::add_fg(),
-                        "Commits in compare, not in base",
-                    )
-                    .into_any_element(),
-                    stat_pill(
-                        format!("↓ {}", data.cmp.behind.len()),
-                        theme::mod_fg(),
-                        "Commits in base, not in compare",
-                    )
-                    .into_any_element(),
-                ],
-                _ => Vec::new(),
+        let title = self.box_title(Pane::Files, label, open, cx);
+        let (done, all) = self.progress();
+        let foot: AnyElement = match &self.view_commit {
+            Some(v) => v.changes.as_ref().map(|c| plural(c.len(), "file")).unwrap_or_default().into_any_element(),
+            // Nothing is known yet: say nothing, not "0 files".
+            None if self.range_data().is_none() => div().into_any_element(),
+            None if all == 0 => {
+                plural(self.range_data().map(|d| d.changes.len()).unwrap_or(0), "file").into_any_element()
             }
-        };
-        let nerd = self.nerd();
-
-        let header = div()
-            .id("comparison-header")
-            .h(px(34.))
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .pl(px(6.))
-            .pr(px(12.))
-            .cursor_pointer()
-            .hover(|s| s.bg(theme::ash()))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.range_open = !this.range_open;
-                this.persisted.range_collapsed = !this.range_open;
-                this.persisted.save();
-                cx.notify();
-            }))
-            .child(widgets::chevron(open, nerd))
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(theme::TEXT_CONTROL)
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(theme::body())
-                    .child("Comparison"),
-            )
-            .when(!open, |d| {
-                d.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .text_size(theme::TEXT_CONTROL)
-                        .text_color(theme::mute())
-                        .child(summary),
-                )
-                .when(!compact, |d| d.children(pills()))
-            })
-            .when(open, |d| d.child(div().flex_1()));
-
-        let body =
-            div()
+            None => div()
                 .flex()
-                .flex_col()
+                .items_center()
                 .gap(px(10.))
-                .px(px(12.))
-                .pb(px(12.))
-                // 1. What vs what
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.))
-                                .child(self.range_field(Which::Base, cx))
-                                .child(self.range_field(Which::Compare, cx)),
-                        )
-                        .child(
-                            div()
-                                .id("swap")
-                                .w(px(28.))
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(theme::RADIUS)
-                                .border_1()
-                                .border_color(theme::line_hi())
-                                .text_size(theme::TEXT_CODE)
-                                .text_color(theme::body())
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme::ash()).text_color(theme::bone()).border_color(theme::mute()))
-                                .tooltip(|_, cx| cx.new(|_| widgets::Tip("Swap base and compare  ⌘⇧S")).into())
-                                .on_click(cx.listener(|this, _, _, cx| this.swap(cx)))
-                                .child("⇅"),
-                        ),
-                )
-                .child(div().h(px(1.)).bg(theme::line()))
-                // 2. Which view
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .child(
-                            div().flex().items_center().child(micro("View")).child(div().flex_1()).child(
-                                div()
-                                    .id("mode-help")
-                                    .w(px(22.))
-                                    .h(px(22.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(theme::RADIUS)
-                                    .text_size(theme::TEXT_LIST)
-                                    .text_color(if self.info_open { theme::frost() } else { theme::mute() })
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme::ash()).text_color(theme::bone()))
-                                    .tooltip(|_, cx| cx.new(|_| widgets::Tip("How do the two views differ?")).into())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.info_open = !this.info_open;
-                                        cx.notify();
-                                    }))
-                                    .child(if nerd { "\u{ea74}" } else { "?" }),
-                            ),
-                        )
-                        .child(self.view_switch(unrelated, cx))
-                        .when_some(self.mode_sentence(), |d, (text, warn)| {
-                            d.child(div().text_size(theme::TEXT_CONTROL).text_color(theme::mute()).child(text))
-                                .when_some(warn, |d, w| {
-                                    d.child(
-                                        div()
-                                            .flex()
-                                            .gap(px(6.))
-                                            .px(px(8.))
-                                            .py(px(6.))
-                                            .rounded(theme::RADIUS)
-                                            .bg(theme::mod_fg().opacity(0.08))
-                                            .border_l_2()
-                                            .border_color(theme::mod_fg())
-                                            .text_size(theme::TEXT_CONTROL)
-                                            .text_color(theme::mod_fg())
-                                            .child(div().flex_none().child("⚠"))
-                                            .child(div().flex_1().min_w_0().child(w)),
-                                    )
-                                })
-                        }),
-                )
-                // 3. Range facts
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .when_some(data.as_ref(), |d, data| {
-                            let mb = match data.cmp.merge_base {
-                                Some(o) => format!("Merge base {}", short_sha(o)),
-                                None => "No common ancestor".into(),
-                            };
-                            d.child(
-                                div()
-                                    .text_size(theme::TEXT_CONTROL)
-                                    .text_color(if unrelated { theme::mod_fg() } else { theme::mute() })
-                                    .child(mb),
-                            )
-                        })
-                        .child(div().flex_1())
-                        .children(pills()),
-                )
-                .when_some(
-                    match &self.range {
-                        RangeState::Error(e) => Some(e.clone()),
-                        _ => None,
-                    },
-                    |d, e| d.child(div().text_size(theme::TEXT_CONTROL).text_color(theme::del_fg()).child(e)),
-                );
-
-        div()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .border_b_1()
-            .border_color(theme::line())
-            .child(header)
-            .when(open, |d| d.child(body))
-    }
-
-    /// Full-width segmented control: PR Merge | Compare.
-    fn view_switch(&self, unrelated: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let compact = self.compact();
-        let item = |mode: RangeMode, tip: &'static str, cx: &mut Context<Kerf>| {
-            let active = if unrelated { mode == RangeMode::Compare } else { self.mode == mode };
-            let disabled = unrelated && mode == RangeMode::PrMerge;
-            div()
-                // Unique id: "Compare" alone would collide with the Compare branch field.
-                .id(match mode {
-                    RangeMode::PrMerge => "view-pr-merge",
-                    RangeMode::Compare => "view-compare",
-                })
-                .flex_1()
-                .h(px(24.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(theme::RADIUS)
-                .text_size(theme::TEXT_CONTROL)
-                .when(active, |d| d.bg(theme::slate()).text_color(theme::bone()).font_weight(gpui::FontWeight::MEDIUM))
-                .when(!active && !disabled, |d| {
-                    d.text_color(theme::mute()).cursor_pointer().hover(|s| s.text_color(theme::bone()))
-                })
-                .when(disabled, |d| d.text_color(theme::faint()))
-                .tooltip(move |_, cx| cx.new(|_| widgets::Tip(tip)).into())
-                .when(!disabled, |d| {
-                    d.on_click(cx.listener(move |this, _, _, cx| {
-                        if this.mode != mode {
-                            this.toggle_mode(cx)
-                        }
-                    }))
-                })
-                .child(if compact { mode.short() } else { mode.label() })
+                .child(widgets::progress(done, all, 12.))
+                .child(format!("{done}/{all} reviewed"))
+                .into_any_element(),
         };
-        div()
-            .flex()
-            .gap(px(2.))
-            .p(px(2.))
-            .rounded(theme::RADIUS)
-            .bg(theme::crypt())
-            .border_1()
-            .border_color(theme::line_hi())
-            .child(item(RangeMode::PrMerge, "Only what compare adds — like a GitHub PR  ⌘⇧M", cx))
-            .child(item(RangeMode::Compare, "Full difference between the two tips  ⌘⇧M", cx))
-    }
-
-    /// Plain-language description of the current mode, plus a warning when it can mislead.
-    fn mode_sentence(&self) -> Option<(String, Option<String>)> {
-        let (b, c) = (self.base.as_deref()?, self.compare.as_deref()?);
-        let (b, c) = (self.display_ref(b), self.display_ref(c));
-        let data = self.range_data();
-        if data.is_some_and(|d| d.cmp.unrelated()) {
-            return Some((format!("{b} and {c} share no history — showing the full difference."), None));
+        if !open {
+            return folded(title, foot);
         }
-        Some(match self.mode {
-            RangeMode::PrMerge => (format!("Changes on {c} since it branched from {b}."), None),
-            RangeMode::Compare => {
-                let behind = data.map(|d| d.cmp.behind.len()).unwrap_or(0);
-                (
-                    format!("Everything that differs between {b} and {c} right now."),
-                    (behind > 0).then(|| {
-                        format!(
-                            "{behind} commit{} only on {b} will show as removals.",
-                            if behind == 1 { "" } else { "s" }
-                        )
-                    }),
-                )
-            }
-        })
-    }
-
-    /// Tab strip — tabs only. Tools for the active tab live in `render_list_toolbar`.
-    fn render_tabs(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (files, commits) =
-            self.range_data().map(|d| (d.changes.len(), d.cmp.ahead.len() + d.cmp.behind.len())).unwrap_or((0, 0));
-        let tab = |this: &Kerf, t: Tab, label: &'static str, n: usize, cx: &mut Context<Kerf>| {
-            let active = this.tab == t;
-            div()
-                .id(SharedString::from(format!("tab-{label}")))
-                .flex_1()
-                .h_full()
-                .relative()
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(6.))
-                .cursor_pointer()
-                .when(!active, |d| d.hover(|s| s.bg(theme::ash())))
-                .on_click(cx.listener(move |this, _, _, cx| this.set_tab(t, cx)))
-                .child(
-                    div()
-                        .text_size(theme::TEXT_LIST)
-                        .font_weight(if active { gpui::FontWeight::MEDIUM } else { gpui::FontWeight::NORMAL })
-                        .text_color(if active { theme::bone() } else { theme::mute() })
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .px(px(6.))
-                        .rounded(px(8.))
-                        .bg(if active { theme::slate() } else { theme::crypt() })
-                        .text_size(theme::TEXT_CONTROL)
-                        .text_color(if active { theme::body() } else { theme::mute() })
-                        .child(widgets::thousands(n as u64)),
-                )
-                .when(active, |d| {
-                    d.child(div().absolute().bottom_0().left(px(12.)).right(px(12.)).h(px(2.)).bg(theme::frost()))
-                })
+        let known = match &self.view_commit {
+            Some(v) => v.changes.is_some(),
+            None => self.range_data().is_some(),
         };
-        div()
-            .flex_none()
-            .h(px(36.))
-            .flex()
-            .border_b_1()
-            .border_color(theme::line())
-            .child(tab(self, Tab::Files, "Files", files, cx))
-            .child(tab(self, Tab::Commits, "Commits", commits, cx))
-    }
-
-    /// Files tab toolbar: search field + tree/list switch.
-    fn render_list_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let filtering = self.input == Input::Filter;
-        let nerd = self.nerd();
-        let has_text = !self.filter.is_empty();
-        div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .px(px(12.))
-            .py(px(8.))
-            .child(
+        let typing = self.input == Input::Filter;
+        let filtering = typing || !self.filter.is_empty();
+        let hidden = if self.persisted.hide.reviewed && of_commit.is_none() { done } else { 0 };
+        let selected = self.pane == Pane::Files;
+        let mut b = boxed(selected).flex_1().min_h_0();
+        b.style().flex_grow = Some(1.7);
+        b.when(filtering, |d| {
+            let shown = self.rows.iter().filter(|r| matches!(r, ListRow::File { .. })).count();
+            let total = self.view_changes().map(|(_, c)| c.len()).unwrap_or(0);
+            d.child(
                 div()
                     .id("filter")
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(28.))
+                    .flex_none()
+                    .mt(px(12.))
+                    .h(px(26.))
+                    .px(theme::PAD)
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .px(px(8.))
-                    .bg(theme::crypt())
-                    .border_1()
-                    .border_color(if filtering { theme::frost() } else { theme::line_hi() })
-                    .rounded(theme::RADIUS)
+                    .gap(px(10.))
                     .cursor_text()
-                    .text_size(theme::TEXT_LIST)
-                    .hover(|s| s.border_color(theme::mute()))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.input = Input::Filter;
                         cx.notify();
                     }))
-                    .child(div().flex_none().text_color(theme::mute()).child(if nerd { "\u{ea6d}" } else { "⌕" }))
-                    .child(div().flex_1().min_w_0().flex().items_center().overflow_hidden().whitespace_nowrap().map(
-                        |d| {
-                            if !has_text && !filtering {
-                                d.text_color(theme::mute()).child("Search files")
-                            } else {
-                                d.text_color(theme::bone())
-                                    .child(self.filter.clone())
-                                    .when(filtering, |d| d.child(div().w(px(1.)).h(px(16.)).bg(theme::frost())))
-                            }
-                        },
-                    ))
-                    .when(has_text, |d| {
-                        d.child(
-                            div()
-                                .id("filter-clear")
-                                .flex_none()
-                                .w(px(18.))
-                                .h(px(18.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(theme::RADIUS)
-                                .text_color(theme::mute())
-                                .hover(|s| s.bg(theme::slate()).text_color(theme::bone()))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.filter.clear();
-                                    this.input = Input::None;
-                                    this.selected = None;
-                                    this.rebuild_rows();
-                                    cx.notify();
-                                }))
-                                .child(if nerd { "\u{ea76}" } else { "✕" }),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .p(px(2.))
-                    .gap(px(2.))
-                    .rounded(theme::RADIUS)
-                    .bg(theme::crypt())
-                    .border_1()
-                    .border_color(theme::line_hi())
-                    .child(seg("tree", "Tree", self.tree, "Folders  t").on_click(cx.listener(|this, _, w, cx| {
-                        if !this.tree {
-                            w.dispatch_action(Box::new(super::ToggleTree), cx);
-                        }
-                    })))
-                    .child(seg("flat", "List", !self.tree, "Flat list of paths  t").on_click(cx.listener(
-                        |this, _, w, cx| {
-                            if this.tree {
-                                w.dispatch_action(Box::new(super::ToggleTree), cx);
-                            }
+                    .child(div().font_weight(FontWeight::BOLD).text_color(theme::frost()).child("f"))
+                    .child(typed(&self.filter, "part of a path", typing))
+                    .child(div().flex_none().text_color(theme::mute()).child(format!("{shown} of {total}")))
+                    .child(link("filter-clear", "clear", "Show every file again  Esc").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.filter.clear();
+                            this.input = Input::None;
+                            this.input_changed_filter(cx);
                         },
                     ))),
             )
+        })
+        .child(self.list_area(Bar::Files, cx))
+        .child(title)
+        .when(!filtering, |d| {
+            d.child(
+                on_top_right()
+                    .text_color(theme::body())
+                    .when(hidden > 0, |d| {
+                        d.child(
+                            link("hidden", format!("{hidden} hidden"), "Show reviewed files again  H")
+                                .text_color(theme::mute())
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_part(Part::Reviewed, cx))),
+                        )
+                    })
+                    .child(link("to-filter", "f filter", "Show only files with this in their path  f").on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.pane = Pane::Files;
+                            this.input = Input::Filter;
+                            cx.notify();
+                        }),
+                    )),
+            )
+        })
+        .when(known, |d| d.child(on_bottom().child(foot)))
+        .into_any_element()
     }
 
-    fn render_list(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let loading = matches!(self.range, RangeState::Loading) && self.rows.is_empty();
-        if loading {
-            return div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .children((0..8).map(|i| {
-                    div().h(theme::ROW_LIST).mx(px(12.)).flex().items_center().child(
-                        div().h(px(8.)).w(px(80. + (i * 37 % 120) as f32)).bg(theme::ash()).rounded(theme::RADIUS),
-                    )
-                }))
-                .into_any_element();
+    pub fn input_changed_filter(&mut self, cx: &mut Context<Self>) {
+        self.rebuild_rows();
+        if let Some(p) = self.current_target().map(|t| t.change.path.clone()) {
+            self.open_path(&p, cx);
         }
-        if matches!(self.range, RangeState::Idle) {
-            return div()
-                .flex_1()
-                .p(px(12.))
-                .text_size(theme::TEXT_LIST)
-                .text_color(theme::mute())
-                .child("Pick a base and compare branch.")
-                .into_any_element();
+        cx.notify();
+    }
+
+    fn render_commits(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let open = !self.persisted.hide.commits;
+        let title = self.box_title(Pane::Commits, "[2] commits".into(), open, cx);
+        let (ahead, behind) = self.range_data().map(|d| (d.cmp.ahead.len(), d.cmp.behind.len())).unwrap_or_default();
+        let count = div().text_color(theme::mute()).child(if self.range_data().is_none() {
+            String::new()
+        } else if behind > 0 {
+            format!("{ahead} ahead, {behind} behind")
+        } else {
+            format!("{ahead} ahead")
+        });
+        if !open {
+            return folded(title, count.into_any_element());
         }
-        let count = self.rows.len();
-        div()
+        let order = if self.persisted.newest_first { "newest first" } else { "oldest first" };
+        boxed(self.pane == Pane::Commits)
             .flex_1()
             .min_h_0()
-            .flex()
-            .flex_row()
+            // Below the title, so the title covers the frame.
+            .children(self.render_work_row(cx))
+            .child(self.list_area(Bar::Commits, cx))
+            .child(title)
             .child(
-                uniform_list(
-                    "list",
-                    count,
-                    cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                        range.map(|ix| this.render_row(ix, cx)).collect::<Vec<_>>()
-                    }),
-                )
-                .track_scroll(self.list_scroll.clone())
-                .flex_1()
-                .min_w_0()
-                .h_full(),
+                on_bottom()
+                    .child(
+                        link("order", order, "Change the order  o")
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_order(cx))),
+                    )
+                    .when(self.range_data().is_some(), |d| d.child(count)),
             )
-            .child(self.render_scrollbar(super::scrollbar::Bar::List, cx))
             .into_any_element()
     }
 
-    fn render_row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
-        let compact = self.compact();
-        let row = &self.rows[ix];
-        let selected = self.selected == Some(ix);
-        let base = div()
-            .id(("row", ix))
+    /// A list of whole rows. Its scroll bar runs in the space right of the text.
+    fn list_area(&mut self, bar: Bar, cx: &mut Context<Self>) -> impl IntoElement {
+        let files = bar == Bar::Files;
+        let (id, n, scroll, area) = if files {
+            ("files", self.rows.len(), self.list_scroll.clone(), self.files_area.clone())
+        } else {
+            ("commits", self.commit_rows.len(), self.commit_scroll.clone(), self.commits_area.clone())
+        };
+        let height = widgets::whole_rows(area.get(), theme::ROW_LIST);
+        let list = uniform_list(
+            id,
+            n,
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                range
+                    .map(|ix| if files { this.render_file_row(ix, cx) } else { this.render_commit_row(ix, cx) })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(scroll)
+        .w_full();
+        div()
+            .flex_1()
+            .min_h_0()
+            .mt(px(if files && (self.input == Input::Filter || !self.filter.is_empty()) { 2. } else { 10. }))
+            .mb(px(12.))
+            .relative()
+            .child(widgets::measure(&area))
+            .child(match height {
+                Some(h) => list.h(h),
+                None => list.h_full(),
+            })
+            .child(div().absolute().top_0().bottom_0().right_0().child(self.render_scrollbar(bar, cx)))
+    }
+
+    fn row_base(&self, id: &'static str, ix: usize, selected: bool, pane: Pane) -> Stateful<Div> {
+        let filled = selected && self.pane == pane;
+        div()
+            .id((id, ix))
             .h(theme::ROW_LIST)
             .w_full()
             .flex()
             .items_center()
-            .gap(px(6.))
-            .pr(px(12.))
-            .text_size(theme::TEXT_LIST)
-            .text_color(if selected { theme::bone() } else { theme::body() })
-            .border_l_2()
-            .border_color(if selected { theme::frost() } else { gpui::transparent_black() })
-            .when(selected, |d| d.bg(theme::slate()))
-            .when(row.selectable(), |d| {
-                d.cursor_pointer().when(!selected, |d| d.hover(|s| s.bg(theme::ash()))).on_click(cx.listener(
-                    move |this, ev: &gpui::ClickEvent, _, cx| {
-                        // Double-click keeps the file in its own (pinned) tab.
-                        if ev.click_count() >= 2 {
-                            this.pin_next = true;
-                            if this.selected == Some(ix) {
-                                this.pin_active(cx);
-                                return;
-                            }
-                        }
-                        this.click_row(ix, cx);
-                        this.pin_next = false;
-                    },
-                ))
-            });
-        let indent = |depth: usize| px(6. + depth as f32 * 14.);
+            .gap(px(10.))
+            .px(theme::PAD)
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .text_color(if filled { theme::on() } else { theme::body() })
+            .when(filled, |d| d.bg(theme::frost()))
+            .when(selected && !filled, |d| d.bg(theme::slate()))
+            .when(!selected, |d| d.hover(|s| s.bg(theme::ash())))
+    }
+
+    fn render_file_row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(row) = self.rows.get(ix) else { return div().into_any_element() };
+        let selected = self.selected == Some(ix);
+        let on = selected && self.pane == Pane::Files;
+        let color = |c: gpui::Hsla| if on { theme::on() } else { c };
+        let base = self.row_base("row", ix, selected, Pane::Files);
+        // `[x] ` column: names of files and folders start at the same place.
+        let marks = !self.commit_open();
+        let mark_w = ch(3.);
+        let step = |depth: usize| px(depth as f32 * f32::from(ch(2.)));
+        let click = cx.listener(move |this: &mut Self, ev: &gpui::ClickEvent, _, cx| {
+            // Double click keeps the file in its own tab.
+            this.pin_next = ev.click_count() >= 2;
+            if this.pin_next && this.selected == Some(ix) {
+                this.pin_active(cx);
+            }
+            this.click_row(ix, cx);
+            this.pin_next = false;
+        });
         match row {
-            ListRow::Summary => {
-                let d = self.range_data();
-                let (a, x) = d.map(|d| (d.additions, d.deletions)).unwrap_or((0, 0));
-                base.pl(px(12.))
-                    .text_size(theme::TEXT_CONTROL)
-                    .text_color(theme::mute())
-                    .child(format!(
-                        "{} files changed",
-                        d.map(|d| widgets::thousands(d.changes.len() as u64)).unwrap_or_default()
-                    ))
-                    .child(div().flex_1())
-                    .child(counts(Some(a), Some(x)))
-                    .when(!compact, |d| d.child(ratio_bar(a, x)))
+            ListRow::Notice(n) => div()
+                .h(theme::ROW_LIST)
+                .px(theme::PAD)
+                .flex()
+                .items_center()
+                .text_color(theme::mute())
+                .child(el().child(one(n.clone())))
+                .into_any_element(),
+            ListRow::Quiet { count, open } => base
+                .on_click(click)
+                .tooltip(|_, cx| {
+                    cx.new(|_| widgets::Tip("Lock files and build output. They do not count as files to review".into()))
+                        .into()
+                })
+                .child(div().w(mark_w).flex_none().text_color(color(theme::frost())).child(if *open {
+                    "▾"
+                } else {
+                    "▸"
+                }))
+                .child(el().flex_1().text_color(color(theme::mute())).child(one("generated, not counted")))
+                .child(div().flex_none().text_color(color(theme::mute())).child(count.to_string()))
+                .into_any_element(),
+            ListRow::Aside(i) => {
+                let Some(a) = self.work().and_then(|w| w.asides.get(*i)) else { return base.into_any_element() };
+                let note = super::work::aside_note(a);
+                let opens = a.why == crate::git::work::Why::Many;
+                let tip =
+                    format!("{}: {note}. Not counted{}", a.path, if opens { ". Click to list its files" } else { "" });
+                base.on_click(click)
+                    .tooltip(move |_, cx| cx.new(|_| widgets::Tip(tip.clone().into())).into())
+                    .child(div().w(mark_w).flex_none().text_color(color(theme::frost())).child(if opens {
+                        "▸"
+                    } else {
+                        ""
+                    }))
+                    .child(el().flex_1().child(one(a.path.clone())))
+                    .child(div().flex_none().text_color(color(theme::mute())).child(note))
                     .into_any_element()
             }
-            ListRow::Notice(n) => base
-                .pl(px(14.))
-                .text_size(theme::TEXT_CONTROL)
-                .text_color(theme::mute())
-                .child(n.clone())
-                .into_any_element(),
             ListRow::Dir { name, depth, collapsed, files, .. } => base
-                .pl(indent(*depth))
-                .text_color(if selected { theme::bone() } else { theme::body() })
-                .child(widgets::chevron(!*collapsed, self.nerd()))
+                .on_click(click)
+                // A folder has no `[ ]`: its arrow stands there, so only nesting indents the name.
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .child(format!("{name}/")),
+                        .when(marks, |d| d.w(mark_w))
+                        .flex_none()
+                        .text_color(color(theme::frost()))
+                        .child(if *collapsed { "▸" } else { "▾" }),
                 )
-                .child(
-                    div().flex_none().text_size(theme::TEXT_CONTROL).text_color(theme::mute()).child(files.to_string()),
-                )
+                .child(el().flex_1().pl(step(*depth)).child(one(format!("{name}/"))))
+                .child(div().flex_none().text_color(color(theme::mute())).child(files.to_string()))
                 .into_any_element(),
             ListRow::File { change, depth } => {
-                let Some(data) = self.range_data() else { return base.into_any_element() };
-                let c = &data.changes[*change];
-                let in_tree = self.tree && self.filter.is_empty();
-                let (dir, file) = match c.path.rsplit_once('/') {
-                    Some((d, f)) => (format!("{d}/"), f.to_string()),
-                    None => (String::new(), c.path.clone()),
-                };
-                let viewed = self.viewed.contains(&c.path);
-                let renamed = match (&c.old_path, c.similarity) {
-                    (Some(old), Some(sim)) if !in_tree => Some(format!("← {old}  {sim}%")),
-                    (Some(_), Some(sim)) => Some(format!("{sim}%")),
-                    _ => None,
-                };
-                let name_color = if selected {
-                    theme::bone()
-                } else if viewed {
-                    theme::mute()
-                } else {
-                    theme::bone()
-                };
-                // Flat list: dim folder part, bright file name. Tree: file name only.
-                let label = div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(
-                    if in_tree || dir.is_empty() {
-                        StyledText::new(SharedString::from(file.clone())).with_highlights([(
-                            0..file.len(),
-                            HighlightStyle { color: Some(name_color), ..Default::default() },
-                        )])
-                    } else {
-                        let text = format!("{dir}{file}");
-                        StyledText::new(SharedString::from(text.clone())).with_highlights([
-                            (0..dir.len(), HighlightStyle { color: Some(theme::mute()), ..Default::default() }),
-                            (dir.len()..text.len(), HighlightStyle { color: Some(name_color), ..Default::default() }),
-                        ])
-                    },
-                );
+                let Some((_, changes)) = self.view_changes() else { return base.into_any_element() };
+                let Some(c) = changes.get(*change) else { return base.into_any_element() };
+                let in_tree = self.tree && self.filter.is_empty() && !c.is_generated();
+                let read = marks && self.is_read(&c.path);
+                let stale = marks && !read && self.read.contains_key(&c.path);
+                let mut tip = format!("{}, {}", c.path, widgets::status_word(c.status));
+                if let Some(old) = &c.old_path {
+                    tip.push_str(&format!(" from {old}"));
+                }
+                if stale {
+                    tip.push_str(", changed since you read it");
+                }
                 let path = c.path.clone();
-                base.pl(indent(*depth))
-                    .tooltip(move |_, cx| cx.new(|_| PathTip(path.clone())).into())
-                    .child(status_glyph(c.status))
-                    .child(label)
-                    .when_some(renamed, |d, r| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .max_w(px(140.))
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .text_size(theme::TEXT_CONTROL)
-                                .text_color(theme::frost())
-                                .child(r),
-                        )
-                    })
-                    .when(c.binary && !compact, |d| {
-                        d.child(div().text_size(theme::TEXT_MICRO).text_color(theme::mute()).child("BIN"))
-                    })
-                    .when(c.is_generated() && !compact, |d| {
-                        d.child(div().text_size(theme::TEXT_MICRO).text_color(theme::mute()).child("GEN"))
-                    })
-                    .child(counts(c.additions.map(u64::from), c.deletions.map(u64::from)))
-                    .when(viewed, |d| {
-                        d.child(div().text_size(theme::TEXT_CONTROL).text_color(theme::mute()).child("✓"))
-                    })
-                    .into_any_element()
-            }
-            ListRow::Group { group, count, open } => base
-                .pl(px(10.))
-                .text_size(theme::TEXT_MICRO)
-                .text_color(theme::mute())
-                .child(widgets::chevron(*open, self.nerd()))
-                .child(match group {
-                    Group::Ahead => "Ahead · In Compare, Not Base",
-                    Group::Behind => "Behind · In Base, Not Compare",
-                })
-                .child(div().flex_1())
-                .child(
-                    div()
-                        .text_color(match group {
-                            Group::Ahead => theme::add_fg(),
-                            Group::Behind => theme::mod_fg(),
-                        })
-                        .child(count.to_string()),
-                )
-                .into_any_element(),
-            ListRow::Commit { group, idx } => {
-                let Some(c) = self.commit(*group, *idx) else { return base.into_any_element() };
-                let open = self.expanded.as_ref().is_some_and(|e| e.oid == c.oid);
-                let sha = c.oid.to_string();
-                let is_base = self.base.as_deref().is_some_and(|b| b.len() >= 7 && sha.starts_with(b));
-                let is_compare = self.compare.as_deref().is_some_and(|b| b.len() >= 7 && sha.starts_with(b));
-                base.pl(px(10.))
-                    .child(widgets::chevron(open, self.nerd()))
-                    .child(
-                        div().flex_none().text_size(theme::TEXT_CONTROL).text_color(theme::syn_type()).child(c.short()),
-                    )
-                    .when(c.is_merge() && !compact, |d| {
-                        d.child(
-                            div().flex_none().text_size(theme::TEXT_MICRO).text_color(theme::frost()).child("MERGE"),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .child(c.summary.clone()),
-                    )
-                    .when(is_base, |d| d.child(tag_badge("Base")))
-                    .when(is_compare, |d| d.child(tag_badge("Compare")))
-                    .when(selected, |d| {
-                        d.child(seg(format!("set-base-{ix}"), "Base", false, "Use this commit as base  b").on_click(
-                            cx.listener(|_this, _, w, cx| {
-                                cx.stop_propagation();
-                                w.dispatch_action(Box::new(super::SetBase), cx);
-                            }),
-                        ))
-                        .child(
-                            seg(format!("set-compare-{ix}"), "Compare", false, "Use this commit as compare  c")
-                                .on_click(cx.listener(|_this, _, w, cx| {
-                                    cx.stop_propagation();
-                                    w.dispatch_action(Box::new(super::SetCompare), cx);
-                                })),
-                        )
-                    })
-                    .when(!selected && !compact, |d| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .text_size(theme::TEXT_CONTROL)
-                                .text_color(theme::mute())
-                                .child(age(c.time)),
-                        )
-                    })
-                    .into_any_element()
-            }
-            ListRow::CommitFile { change } => {
-                let Some(c) = self.expanded.as_ref().and_then(|e| e.changes.as_ref()).and_then(|ch| ch.get(*change))
-                else {
-                    return base.into_any_element();
+                let name = if in_tree { c.path.rsplit('/').next().unwrap_or(&c.path) } else { &c.path };
+                let text = if on || read {
+                    el().text_color(color(theme::mute()))
+                        .when(on, |d| d.font_weight(FontWeight::MEDIUM))
+                        .child(one(name.to_string()))
+                } else {
+                    path_text(name)
                 };
-                base.pl(px(34.))
-                    .child(status_glyph(c.status))
+                base.on_click(click)
+                    .tooltip(move |_, cx| cx.new(|_| widgets::Tip(tip.clone().into())).into())
+                    .when(marks && !c.is_generated(), |d| {
+                        let (sign, c) = match (read, stale) {
+                            (true, _) => ("[x]", theme::add_fg()),
+                            (_, true) => ("[!]", theme::mod_fg()),
+                            _ => ("[ ]", theme::mute()),
+                        };
+                        d.child(
+                            widgets::outlined(div().id(("mark", ix)), on)
+                                .w(mark_w)
+                                .flex_none()
+                                .text_color(color(c))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_read(Some(path.clone()), false, cx);
+                                }))
+                                .child(sign),
+                        )
+                    })
+                    .when(marks && c.is_generated(), |d| d.child(div().w(mark_w).flex_none()))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .child(c.path.clone()),
+                            .pl(step(*depth))
+                            .flex()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(color(widgets::status_color(c.status)))
+                                    .child(c.status.glyph()),
+                            )
+                            .child(text),
                     )
-                    .child(counts(c.additions.map(u64::from), c.deletions.map(u64::from)))
+                    .child(count_columns(c.additions, c.deletions, c.binary, on))
                     .into_any_element()
             }
         }
     }
-}
 
-struct PathTip(String);
+    pub fn commit_open(&self) -> bool {
+        self.view_commit.is_some()
+    }
 
-impl Render for PathTip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px(px(8.))
-            .py(px(4.))
-            .bg(theme::crypt())
-            .border_1()
-            .border_color(theme::line_hi())
-            .rounded(theme::RADIUS)
-            .text_size(theme::TEXT_CONTROL)
-            .text_color(theme::body())
-            .child(self.0.clone())
+    fn render_commit_row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let note = |text: String| {
+            div()
+                .h(theme::ROW_LIST)
+                .px(theme::PAD)
+                .flex()
+                .items_center()
+                .text_color(theme::mute())
+                .child(el().child(one(text)))
+                .into_any_element()
+        };
+        let Some(CommitRow::Commit { group, idx }) = self.commit_rows.get(ix).copied() else {
+            return note(match self.commit_rows.get(ix) {
+                Some(CommitRow::OnlyInBase) => "only in [b], the old side".into(),
+                _ => "No commits ahead".into(),
+            });
+        };
+        let Some(c) = self.commit(group, idx) else { return note(String::new()) };
+        let open = self.view_commit.as_ref().is_some_and(|v| v.info.oid == c.oid);
+        let selected = open || (self.pane == Pane::Commits && self.commit_sel == Some(ix));
+        let on = selected && self.pane == Pane::Commits;
+        let color = |c: gpui::Hsla| if on { theme::on() } else { c };
+        let read = self.commit_read(c.oid);
+        let tip = format!("{}  {}, {}", c.summary, c.author, age(c.time));
+        self.row_base("commit", ix, selected, Pane::Commits)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.pane = Pane::Commits;
+                this.select_commit_row(ix, cx);
+            }))
+            .tooltip(move |_, cx| cx.new(|_| widgets::Tip(tip.clone().into())).into())
+            .child(
+                div()
+                    .w(ch(3.))
+                    .flex_none()
+                    .text_color(color(if read { theme::add_fg() } else { theme::mute() }))
+                    .child(if read { "[x]" } else { "[ ]" }),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(color(if group == Group::Ahead { theme::mod_fg() } else { theme::mute() }))
+                    .child(c.short()),
+            )
+            .child(
+                el().flex_1()
+                    .text_color(color(if read { theme::mute() } else { theme::bone() }))
+                    .when(on, |d| d.font_weight(FontWeight::MEDIUM))
+                    .child(one(c.summary.clone())),
+            )
+            .when(c.is_merge(), |d| d.child(div().flex_none().text_color(color(theme::mute())).child("merge")))
+            .child(div().w(ch(4.)).flex_none().flex().justify_end().text_color(color(theme::mute())).child(age(c.time)))
+            .into_any_element()
     }
 }
 
-fn stat_pill(text: String, color: gpui::Hsla, tip: &'static str) -> impl IntoElement {
+/// A folded box is only its title and its summary on one line.
+fn folded(title: Div, foot: AnyElement) -> AnyElement {
     div()
-        .id(SharedString::from(tip))
-        .h(theme::CONTROL_H)
-        .px(px(8.))
-        .flex()
-        .items_center()
-        .rounded(theme::RADIUS)
-        .bg(theme::crypt())
-        .text_size(theme::TEXT_CONTROL)
-        .text_color(color)
-        .tooltip(move |_, cx| cx.new(|_| widgets::Tip(tip)).into())
-        .child(text)
-}
-
-fn tag_badge(text: &'static str) -> impl IntoElement {
-    div()
+        .relative()
         .flex_none()
-        .px(px(4.))
-        .rounded(theme::RADIUS)
-        .border_1()
-        .border_color(theme::frost())
-        .text_size(theme::TEXT_MICRO)
-        .text_color(theme::frost())
-        .child(text)
-}
-
-/// Five-block add/delete ratio, like GitHub's diffstat.
-fn ratio_bar(add: u64, del: u64) -> impl IntoElement {
-    let total = add + del;
-    let green = if total == 0 { 0 } else { ((add as f64 / total as f64) * 5.).round() as usize };
-    let red = if total == 0 { 0 } else { 5 - green };
-    div().flex().flex_none().gap(px(2.)).children((0..5).map(move |i| {
-        let color = if i < green {
-            theme::add_fg()
-        } else if i < green + red {
-            theme::del_fg()
-        } else {
-            theme::line_hi()
-        };
-        div().w(px(7.)).h(px(7.)).rounded(px(1.)).bg(color)
-    }))
-}
-
-/// Minimise / maximise / close, for Linux windows without server-side decorations.
-fn window_controls(window: &Window) -> impl IntoElement {
-    let button = |id: &'static str, glyph: &'static str, danger: bool| {
-        div()
-            .id(id)
-            .w(px(34.))
-            .h(px(26.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(theme::RADIUS)
-            .text_size(theme::TEXT_LIST)
-            .text_color(theme::body())
-            .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .hover(move |s| {
-                if danger {
-                    s.bg(theme::del_emph()).text_color(theme::bone())
-                } else {
-                    s.bg(theme::ash()).text_color(theme::bone())
-                }
-            })
-            .child(glyph)
-    };
-    div()
-        .flex()
-        .gap(px(2.))
-        .ml(px(8.))
-        .child(button("win-min", "–", false).on_click(|_, window, _| window.minimize_window()))
-        .child(
-            button("win-max", if window.is_maximized() { "❐" } else { "□" }, false)
-                .on_click(|_, window, _| window.zoom_window()),
-        )
-        .child(button("win-close", "✕", true).on_click(|_, window, _| window.remove_window()))
+        .h(px(2.))
+        .mb(px(8.))
+        // First child, so the title covers it (see `boxed`).
+        .child(div().absolute().top_0().left_0().right_0().h(px(1.)).bg(theme::line()))
+        .child(title)
+        .child(on_top_right().text_size(theme::TEXT_CONTROL).child(foot))
+        .into_any_element()
 }

@@ -8,12 +8,13 @@ use gpui::{div, point, prelude::*, px, AnyElement, Context, MouseButton, MouseDo
 
 /// Smallest thumb, so it stays grabbable on huge lists.
 pub const MIN_THUMB: f32 = 24.;
-pub const WIDTH: f32 = 12.;
-pub const MAP_WIDTH: f32 = 18.;
+pub const WIDTH: f32 = 10.;
+pub const MAP_WIDTH: f32 = 14.;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bar {
-    List,
+    Files,
+    Commits,
     Diff,
 }
 
@@ -56,6 +57,10 @@ impl Metrics {
         }
         (self.offset / self.max_offset()).clamp(0., 1.) * travel
     }
+    /// First row on screen. Half a pixel of slack: offsets are not always whole.
+    pub fn top_row(&self) -> usize {
+        ((self.offset + 0.5) / f32::from(crate::theme::ROW_CODE)).floor() as usize
+    }
     /// Scroll offset that puts the thumb top at `thumb_top` (track-relative).
     pub fn offset_for(&self, thumb_top: f32) -> f32 {
         let travel = self.viewport - self.thumb_h();
@@ -71,6 +76,14 @@ impl Metrics {
         }
         let frac = (y / self.viewport).clamp(0., 1.);
         (frac * self.content - self.viewport / 2.).clamp(0., self.max_offset())
+    }
+    /// Height of one of `rows` rows on the minimap. A text that fits the window is not stretched,
+    /// so every mark stands exactly beside its line.
+    pub fn map_row(&self, rows: usize, row_h: f32) -> f32 {
+        if self.viewport <= 0. {
+            return row_h;
+        }
+        (self.viewport / rows.max(1) as f32).min(row_h)
     }
     /// Minimap viewport frame (top, height), track-relative; content is scaled to fit the track.
     pub fn map_frame(&self) -> (f32, f32) {
@@ -95,14 +108,16 @@ pub fn metrics(handle: &UniformListScrollHandle, rows: usize, row_h: f32) -> Met
         track_top: b.origin.y.into(),
         viewport,
         content,
-        offset: (-f32::from(state.base_handle.offset().y)).max(0.),
+        // The wheel moves gpui's offset past the end, and only the next layout takes it back.
+        offset: (-f32::from(state.base_handle.offset().y)).clamp(0., (content - viewport).max(0.)),
     }
 }
 
 impl Kerf {
     fn bar_handle(&self, bar: Bar) -> (&UniformListScrollHandle, usize, f32) {
         match bar {
-            Bar::List => (&self.list_scroll, self.rows.len(), f32::from(theme::ROW_LIST)),
+            Bar::Files => (&self.list_scroll, self.rows.len(), f32::from(theme::ROW_LIST)),
+            Bar::Commits => (&self.commit_scroll, self.commit_rows.len(), f32::from(theme::ROW_LIST)),
             Bar::Diff => match self.live_scroll() {
                 // Plain diff tab: the two editors' shared scroll.
                 Some((h, rows)) => (h, rows, f32::from(theme::ROW_CODE)),
@@ -125,6 +140,7 @@ impl Kerf {
         let rel = y - m.track_top;
         let top = m.thumb_top();
         let grab = if rel >= top && rel <= top + m.thumb_h() { rel - top } else { m.thumb_h() / 2. };
+        self.chg = None;
         self.scroll_drag = Some(Drag { bar, grab, map: false });
         self.drag_scroll_to(y, cx);
     }
@@ -149,16 +165,14 @@ impl Kerf {
         let show_thumb = m.scrollable();
         div()
             .id(match bar {
-                Bar::List => "list-scrollbar",
+                Bar::Files => "files-scrollbar",
+                Bar::Commits => "commits-scrollbar",
                 Bar::Diff => "diff-scrollbar",
             })
             .relative()
             .flex_none()
             .h_full()
             .w(px(WIDTH))
-            .bg(theme::abyss())
-            // The sidebar list's scrollbar sits against the sidebar's own border: no second edge.
-            .when(bar == Bar::Diff, |d| d.border_l_1().border_color(theme::line()))
             .when(show_thumb, |d| {
                 d.on_mouse_down(
                     MouseButton::Left,
@@ -170,16 +184,33 @@ impl Kerf {
                 .child(
                     div()
                         .absolute()
-                        .left(px(2.))
-                        .right(px(2.))
+                        .left(px(3.))
+                        .right(px(3.))
                         .top(px(m.thumb_top()))
                         .h(px(m.thumb_h()))
-                        .rounded(px(4.))
                         .bg(if dragging { theme::thumb_active() } else { theme::thumb() })
                         .hover(|s| s.bg(theme::thumb_hover())),
                 )
             })
             .into_any_element()
+    }
+
+    /// The marks on the minimap for blocks of changed rows (first row, count, added) of `rows`.
+    pub fn map_marks(&self, blocks: impl Iterator<Item = (usize, usize, bool)>, rows: usize) -> Vec<AnyElement> {
+        let row = self.bar_metrics(Bar::Diff).map_row(rows, theme::ROW_CODE.into());
+        thin_marks(blocks.map(|(start, len, added)| (start as f32 * row, len as f32 * row, added)).collect())
+            .into_iter()
+            .map(|(top, h, added)| {
+                div()
+                    .absolute()
+                    .left(px(4.))
+                    .right(px(4.))
+                    .top(px(top))
+                    .h(px(h.max(MARK_MIN)))
+                    .bg(if added { theme::add_fg() } else { theme::del_fg() })
+                    .into_any_element()
+            })
+            .collect()
     }
 
     /// Minimap column for the diff: change markers + a frame showing what's on screen.
@@ -194,15 +225,13 @@ impl Kerf {
             .flex_none()
             .h_full()
             .w(px(MAP_WIDTH))
-            .bg(theme::void())
-            .border_l_1()
-            .border_color(theme::line())
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
                     if this.bar_metrics(Bar::Diff).scrollable() {
+                        this.chg = None;
                         this.scroll_drag = Some(Drag { bar: Bar::Diff, grab: 0., map: true });
                         this.drag_scroll_to(ev.position.y.into(), cx);
                     }
@@ -224,6 +253,49 @@ impl Kerf {
             })
             .into_any_element()
     }
+}
+
+/// A mark is never lower than this.
+const MARK_MIN: f32 = 2.;
+/// Up to here every block gets its own mark.
+const MARKS_MAX: usize = 400;
+
+/// Thousands of marks (top, height, added) on a track of some hundred pixels lie on top of each other,
+/// and drawing each of them made every frame slow. Then every step of the track gets one mark at most.
+/// Where red and green meet in one step they take turns, so both stay visible.
+fn thin_marks(marks: Vec<(f32, f32, bool)>) -> Vec<(f32, f32, bool)> {
+    if marks.len() <= MARKS_MAX {
+        return marks;
+    }
+    let end = marks.iter().map(|(top, h, _)| top + h.max(MARK_MIN)).fold(0., f32::max);
+    let mut steps = vec![(false, false); (end / MARK_MIN).ceil() as usize + 1];
+    for (top, h, added) in marks {
+        let first = (top / MARK_MIN) as usize;
+        let last = (((top + h) / MARK_MIN).ceil() as usize).clamp(first + 1, steps.len());
+        for s in &mut steps[first..last] {
+            if added {
+                s.1 = true
+            } else {
+                s.0 = true
+            }
+        }
+    }
+    let mut out: Vec<(f32, f32, bool)> = Vec::new();
+    let mut before = true;
+    for (i, step) in steps.into_iter().enumerate() {
+        let added = match step {
+            (false, false) => continue,
+            (true, true) => !before,
+            (_, added) => added,
+        };
+        before = added;
+        let top = i as f32 * MARK_MIN;
+        match out.last_mut() {
+            Some((t, h, a)) if *a == added && *t + *h == top => *h += MARK_MIN,
+            _ => out.push((top, MARK_MIN, added)),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -268,6 +340,29 @@ mod tests {
         assert_eq!(mm.offset_for_map(400.), 3600.);
         let (top, h) = m(1800.).map_frame();
         assert_eq!((top, h), (180., 40.));
+    }
+
+    #[test]
+    fn marks_stand_beside_their_lines_in_a_short_text() {
+        let short = Metrics { content: 264., ..m(0.) };
+        assert_eq!(short.map_row(12, 22.), 22.);
+        // A long one is squeezed to fit the track.
+        assert_eq!(m(0.).map_row(200, 20.), 2.);
+    }
+
+    #[test]
+    fn thousands_of_marks_become_as_many_as_the_track_can_show() {
+        let few = vec![(0., 0.1, false), (0.1, 0.1, true)];
+        assert_eq!(thin_marks(few.clone()), few, "a normal file keeps every mark");
+        // 4,000 changes, red then green, on a track of 800 px.
+        let many: Vec<_> = (0..8000).map(|i| (i as f32 * 0.1, 0.05, i % 2 == 1)).collect();
+        let thin = thin_marks(many);
+        assert!(thin.len() <= 401, "{}", thin.len());
+        assert!(thin.iter().any(|m| m.2) && thin.iter().any(|m| !m.2), "both colours are still there");
+        assert!(thin.iter().map(|m| m.1).sum::<f32>() >= 799., "nothing is left out");
+        // A gap stays a gap.
+        let gap: Vec<_> = (0..500).map(|i| (if i < 250 { 0. } else { 600. } + i as f32 * 0.1, 0.1, true)).collect();
+        assert_eq!(thin_marks(gap).len(), 2);
     }
 
     #[test]

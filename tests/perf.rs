@@ -41,7 +41,14 @@ fn hundred_k_line_rust_file() {
 
     let t = Instant::now();
     let repo = Repo::open(p).unwrap();
-    let cmp = repo.compare(&RangeSpec { base: "main".into(), compare: "b".into(), mode: RangeMode::PrMerge }).unwrap();
+    let cmp = repo
+        .compare(&RangeSpec {
+            base: "main".into(),
+            compare: "b".into(),
+            mode: RangeMode::PrMerge,
+            ..Default::default()
+        })
+        .unwrap();
     let changes = repo.changes(cmp.source).unwrap();
     println!("changes: {:?}", t.elapsed());
 
@@ -83,4 +90,25 @@ fn live_diff_alignment_and_wrap_at_scale() {
     let t = Instant::now();
     let w = diff::wrap_rows(&fd, &rows, 80);
     println!("wrap 100k rows: {:?} ({} visual rows)", t.elapsed(), w.map.len());
+}
+
+/// How long a look at a folder takes, for one with many changed files:
+/// `KERF_FOLDER=C:/big cargo test --release --test perf folder -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn folder_with_many_changed_files() {
+    use kerf::git::work::{HEAD, WORK};
+    let Ok(dir) = std::env::var("KERF_FOLDER") else { return };
+    let spec = RangeSpec { base: HEAD.into(), compare: WORK.into(), ..Default::default() };
+    for round in ["first", "again"] {
+        let repo = Repo::open(std::path::Path::new(&dir)).unwrap();
+        let t = Instant::now();
+        let s = repo.work_state(&[]).unwrap();
+        println!("{round}: look {:?} ({} files)", t.elapsed(), s.0);
+        let t = Instant::now();
+        let cmp = repo.compare(&spec).unwrap();
+        println!("{round}: compare {:?}", t.elapsed());
+        let t = Instant::now();
+        println!("{round}: {} changes {:?}", repo.changes(cmp.source).unwrap().len(), t.elapsed());
+    }
 }

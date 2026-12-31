@@ -3,5 +3,7 @@ pub mod buffer;
 pub mod diff;
 pub mod git;
 pub mod highlight;
+pub mod live_rows;
+pub mod text_file;
 pub mod theme;
 pub mod ui;
