@@ -554,7 +554,10 @@ fn a_conflict_shows_the_file_as_it_is_on_disk() {
     f.git(&["checkout", "-q", "main"]);
     f.write("a.txt", "three\n");
     f.commit("C");
-    let _ = Command::new("git").args(["merge", "other"]).current_dir(f.path()).output();
+    let _ = Command::new("git")
+        .args(["-c", "user.name=T", "-c", "user.email=t@example.com", "merge", "other"])
+        .current_dir(f.path())
+        .output();
     let r = f.repo();
     assert_eq!(names(&r, &work_spec(HEAD, Part::All)), ["M a.txt"]);
 }

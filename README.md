@@ -98,7 +98,7 @@ It is not a git client and not a merge tool: no commits, no pull requests, no so
 
 ## Build it yourself
 
-You need Rust 1.85 or newer. On macOS 12 or newer, Xcode's Metal tools are not needed. On Linux, install these first:
+You need Rust 1.88 or newer. On macOS 12 or newer, Xcode's Metal tools are not needed. On Linux, install these first:
 
 ```bash
 sudo apt install gcc g++ pkg-config libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev libvulkan-dev libzstd-dev libssl-dev

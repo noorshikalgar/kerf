@@ -844,7 +844,7 @@ fn no_hover_changes_the_text_colour() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui");
     for file in std::fs::read_dir(dir).unwrap() {
         let path = file.unwrap().path();
-        let code = std::fs::read_to_string(&path).unwrap();
+        let code = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
         for part in code.split("hover(").skip(1) {
             let style = part.split_once(")\n").map_or(part, |(a, _)| a);
             let is_style = style.starts_with('|') || style.starts_with("move |");

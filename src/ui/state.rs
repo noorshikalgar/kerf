@@ -73,8 +73,14 @@ pub fn now() -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64);
     let t = t.unwrap_or(0);
-    let last = LAST.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |l| Some(t.max(l + 1))).unwrap_or(t);
-    t.max(last + 1)
+    let mut last = LAST.load(Ordering::SeqCst);
+    loop {
+        let next = t.max(last + 1);
+        match LAST.compare_exchange(last, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return next,
+            Err(newer) => last = newer,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
