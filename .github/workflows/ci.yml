@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON((github.base_ref == 'main' || github.ref == 'refs/heads/main') && '["macos-14","ubuntu-24.04","windows-2022"]' || '["macos-14"]') }}
+        os: ${{ fromJSON((github.base_ref == 'main' || github.ref == 'refs/heads/main') && '["macos-15","ubuntu-24.04","windows-2022"]' || '["macos-15"]') }}
     steps:
       - uses: actions/checkout@v5
 
