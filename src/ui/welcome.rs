@@ -1,244 +1,386 @@
-//! Start page (Zed / VS Code style): shown when no repository is open and no tab is open.
-//! The sidebar only exists in git mode, so this page has the whole window.
+//! Start page: what to open, and everything to go on with, latest first. Also the repository list.
 
 use super::app::Kerf;
+use super::compare::{file_name, folder};
+use super::icons::{app_icon, icon, progress_on_fill};
+use super::one_line::one;
 use super::scratch::tilde;
-use super::widgets::micro;
+use super::widgets::{self, boxed, ch, el, link_on, on_top};
+use super::*;
 use crate::theme;
-use gpui::{div, prelude::*, px, AnyElement, Context, Div, FontWeight, SharedString, Stateful};
+use gpui::{div, prelude::*, px, AnyElement, Context, Div, FontWeight, Stateful, Window};
 
-const MAX_RECENTS: usize = 8;
+const MAX_RECENTS: usize = 9;
 
-fn icon(nerd: bool, glyph: &'static str) -> Div {
-    div().w(px(20.)).flex_none().text_size(theme::TEXT_CODE).text_color(theme::mute()).child(if nerd {
-        glyph
-    } else {
-        "›"
-    })
+/// What Enter does on each line of the start page.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StartItem {
+    Open,
+    Texts,
+    Files,
+    Keys,
+    Repo(PathBuf),
+    /// Two files, open or not.
+    Pair(PathBuf, PathBuf),
+    /// A compare with typed text: only as long as Kerf runs.
+    Text(u64),
 }
 
-/// A primary start action as a card: icon, label, one-line explanation.
-fn card(id: &'static str, nerd: bool, glyph: &'static str, label: &'static str, sub: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .w(px(200.))
-        .flex_none()
-        .flex()
-        .flex_col()
-        .gap(px(10.))
-        .p(px(16.))
-        .rounded(px(6.))
-        .bg(theme::abyss())
-        .border_1()
-        .border_color(theme::line_hi())
-        .cursor_pointer()
-        .hover(|s| s.border_color(theme::frost()).bg(theme::crypt()))
-        .child(
-            div()
-                .w(px(32.))
-                .h(px(32.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(theme::RADIUS)
-                .bg(theme::slate())
-                .text_size(theme::TEXT_DISPLAY)
-                .text_color(theme::frost())
-                .child(if nerd { glyph } else { "›" }),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .child(
-                    div()
-                        .text_size(theme::TEXT_LIST)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::bone())
-                        .child(label),
-                )
-                .child(div().text_size(theme::TEXT_CONTROL).text_color(theme::mute()).child(sub)),
-        )
-}
-
-/// A quiet footer link.
-fn link(id: &'static str, label: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .px(px(6.))
-        .py(px(2.))
-        .rounded(theme::RADIUS)
-        .text_size(theme::TEXT_CONTROL)
-        .text_color(theme::mute())
-        .cursor_pointer()
-        .hover(|s| s.text_color(theme::bone()).bg(theme::ash()))
-        .child(label)
-}
+/// What to do besides going on: always the last items, side by side.
+const ACTIONS: [(StartItem, &str, &str); 4] = [
+    (StartItem::Open, "o", "open repo"),
+    (StartItem::Texts, "t", "two texts"),
+    (StartItem::Files, "d", "two files"),
+    (StartItem::Keys, "?", "all keys"),
+];
 
 impl Kerf {
-    /// Centered start page: brand → three primary actions → recent repositories → learn links.
-    pub fn render_start_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let nerd = self.nerd();
-        let recents: Vec<_> = self.persisted.recents.iter().take(MAX_RECENTS).cloned().collect();
+    pub fn toggle_start(&mut self, cx: &mut Context<Self>) {
+        if self.repo_path.is_some() || self.active_tab.is_some() {
+            self.close_overlays();
+            self.start_open = !self.start_open;
+            self.start_sel = 0;
+        }
+        cx.notify();
+    }
 
-        let brand = div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(14.))
-            .child(super::widgets::app_icon(72.))
-            .child(div().text_size(px(30.)).font_weight(FontWeight::BOLD).text_color(theme::bone()).child("Kerf"))
-            .child(
-                div()
-                    .text_size(theme::TEXT_LIST)
-                    .text_color(theme::mute())
-                    .child("The cut between two branches — or any two texts."),
-            );
+    /// Repositories, two files and typed texts in one list, the latest first.
+    fn start_list(&self) -> Vec<StartItem> {
+        let at = |p: &PathBuf| self.persisted.opened.get(&p.display().to_string()).copied().unwrap_or(0);
+        let mut list: Vec<(u64, StartItem)> =
+            self.persisted.recents.iter().map(|p| (at(p), StartItem::Repo(p.clone()))).collect();
+        let pairs = &self.persisted.pairs;
+        list.extend(pairs.iter().map(|p| (p.at, StartItem::Pair(p.left.clone(), p.right.clone()))));
+        list.extend(self.editors.iter().filter_map(|(id, p)| {
+            let listed =
+                self.compare_files(*id).is_some_and(|(l, r)| pairs.iter().any(|x| x.left == l && x.right == r));
+            (!listed && p.facts.empty != [true, true]).then_some((p.touched, StartItem::Text(*id)))
+        }));
+        list.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+        list.into_iter().take(MAX_RECENTS).map(|(_, item)| item).collect()
+    }
 
-        let actions = div()
-            .flex()
-            .justify_center()
-            .gap(px(14.))
-            .child(
-                card("start-open", nerd, "\u{ea62}", "Open Repository", "Compare branches, tags and commits")
-                    .on_click(cx.listener(|this, _, _, cx| this.prompt_open(cx))),
-            )
-            .child(
-                card("start-new", nerd, "\u{ea7f}", "New Diff", "Type or paste two texts — live")
-                    .on_click(cx.listener(|this, _, _, cx| this.new_scratch(cx))),
-            )
-            .child(
-                card("start-files", nerd, "\u{eae1}", "Compare Files", "Any two files on disk")
-                    .on_click(cx.listener(|this, _, _, cx| this.prompt_compare_files(cx))),
-            );
+    pub fn start_items(&self) -> Vec<StartItem> {
+        self.start_list().into_iter().chain(ACTIONS.into_iter().map(|(item, ..)| item)).collect()
+    }
 
-        let recent = (!recents.is_empty()).then(|| {
-            div().w(px(628.)).flex().flex_col().child(micro("Recent").px(px(10.)).mb(px(6.))).children(
-                recents.into_iter().enumerate().map(|(i, p)| {
-                    let exists = p.exists();
-                    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                    let path: SharedString = tilde(&p.display().to_string()).into();
-                    let (open_p, remove_p) = (p.clone(), p.clone());
+    /// How many lines the list has; the buttons come after them.
+    pub fn start_len(&self) -> usize {
+        self.start_list().len()
+    }
+
+    /// Up and down: through the list, then along the buttons. Up from any button is the list again.
+    pub fn start_step(&mut self, down: bool) {
+        let (list, all) = (self.start_len(), self.start_items().len());
+        self.start_sel = match self.start_sel {
+            at if down => (at + 1).min(all - 1),
+            at if at >= list && list > 0 => list - 1,
+            at => at.saturating_sub(1),
+        };
+    }
+
+    /// Left and right: along the buttons.
+    pub fn start_side(&mut self, right: bool, cx: &mut Context<Self>) {
+        let (list, all) = (self.start_len(), self.start_items().len());
+        if self.start_sel >= list {
+            self.start_sel =
+                if right { (self.start_sel + 1).min(all - 1) } else { self.start_sel.saturating_sub(1).max(list) };
+            cx.notify();
+        }
+    }
+
+    fn start_forget(&mut self, item: &StartItem, cx: &mut Context<Self>) {
+        match item {
+            StartItem::Repo(p) => self.persisted.recents.retain(|r| r != p),
+            StartItem::Pair(l, r) => {
+                self.persisted.forget_pair(l, r);
+                // Still open with something typed into it: then `u` brings that back.
+                if let Some(id) = self.compare_of(l, r) {
+                    self.drop_text(id, cx);
+                }
+            }
+            StartItem::Text(id) => self.drop_text(*id, cx),
+            _ => {}
+        }
+        self.persisted.save();
+        self.start_sel = 0;
+        cx.notify();
+    }
+
+    pub fn start_pick(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
+        match self.start_items().get(n).cloned() {
+            Some(StartItem::Open) => self.prompt_open(cx),
+            Some(StartItem::Texts) => self.new_scratch(cx),
+            Some(StartItem::Files) => self.prompt_compare_files(cx),
+            Some(StartItem::Keys) => window.dispatch_action(Box::new(ShowShortcuts), cx),
+            Some(StartItem::Repo(p)) => self.go_to_repo(p, cx),
+            Some(StartItem::Text(id)) => self.show_compare(id, cx),
+            Some(StartItem::Pair(l, r)) => {
+                let gone = [&l, &r].into_iter().find(|p| !p.exists());
+                match gone.filter(|_| self.compare_of(&l, &r).is_none()) {
+                    Some(p) => self.flash(format!("{} is not there any more", tilde(&p.display().to_string())), cx),
+                    None => self.open_files_diff(l, r, cx),
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Opens a repository from a list, or just returns to it when it is the open one.
+    pub fn go_to_repo(&mut self, p: PathBuf, cx: &mut Context<Self>) {
+        if self.repo_path.as_ref() == Some(&p) {
+            self.start_open = false;
+            if self.active_scratch().is_some() {
+                self.back_to_review(cx);
+            }
+            cx.notify();
+        } else if p.exists() {
+            self.open_repo(p, cx);
+        } else {
+            self.flash(format!("{} is not there any more", tilde(&p.display().to_string())), cx);
+        }
+    }
+
+    pub fn render_start_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        // Nine repositories still fit the smallest window.
+        let small = f32::from(window.viewport_size().height) < 760.;
+        let row_h = px(if small { 28. } else { 36. });
+        let item = |n: usize, key: String, cx: &mut Context<Self>| -> Stateful<Div> {
+            let on = n == self.start_sel;
+            div()
+                .id(("start", n))
+                .px(theme::PAD)
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .text_color(if on { theme::on() } else { theme::bone() })
+                .when(on, |d| d.bg(theme::frost()))
+                .when(!on, |d| d.hover(|s| s.bg(theme::ash())))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.start_sel = n;
+                    this.start_pick(n, window, cx)
+                }))
+                .child(
                     div()
-                        .id(("recent", i))
-                        .group("recent")
-                        .h(px(34.))
-                        .flex()
-                        .items_center()
-                        .gap(px(12.))
-                        .px(px(10.))
-                        .rounded(theme::RADIUS)
-                        .when(exists, |d| {
-                            d.cursor_pointer()
-                                .hover(|s| s.bg(theme::ash()))
-                                .on_click(cx.listener(move |this, _, _, cx| this.open_repo(open_p.clone(), cx)))
+                        .flex_none()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(if on { theme::on() } else { theme::frost() })
+                        .child(key),
+                )
+        };
+        let items = self.start_items();
+        let list = items.len() - ACTIONS.len();
+        let in_list = self.start_sel < list;
+        let recent = boxed(in_list)
+            .w_full()
+            .pt(px(14.))
+            .pb(px(12.))
+            .children(items.iter().take(list).enumerate().map(|(n, it)| {
+                let StartItem::Repo(p) = it else {
+                    return self.compare_line(n, it, item(n, (n + 1).to_string(), cx), row_h, cx);
+                };
+                let on = n == self.start_sel;
+                let quiet = if on { theme::on() } else { theme::mute() };
+                let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let key = p.display().to_string();
+                let gone = !p.exists();
+                let what = match self.persisted.ranges.get(&key) {
+                    Some((b, c)) => pieces(vec![short(b).to_string(), short(c).to_string()]),
+                    None => div().flex().child(el().child(one(tilde(&key)))),
+                };
+                let (tip, remove) = (tilde(&key), it.clone());
+                let done = self.persisted.progress.get(&key).copied().filter(|(_, all)| *all > 0);
+                item(n, (n + 1).to_string(), cx)
+                    .h(row_h)
+                    .group("recent")
+                    .tooltip(move |_, cx| cx.new(|_| widgets::Tip(tip.clone().into())).into())
+                    .child(icon("folder-git-2", if on { theme::on() } else { theme::frost() }))
+                    .child(
+                        el().flex_none()
+                            .max_w(px(220.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .when(gone, |d| d.text_color(quiet))
+                            .child(one(name)),
+                    )
+                    .child(what.flex_1().min_w_0().text_color(quiet))
+                    .when(gone, |d| d.child(div().flex_none().text_color(quiet).child("not found")))
+                    .when_some(self.unsaved.get(p).copied().filter(|n| *n > 0 && !gone), |d, n| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_color(if on { theme::on() } else { theme::frost() })
+                                .child(format!("{n} not committed")),
+                        )
+                    })
+                    .child(forget_link(n, "Take it off this list. The repository stays as it is", on, gone).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.start_forget(&remove, cx);
+                        }),
+                    ))
+                    .when_some(done.filter(|_| !gone), |d, (done, all)| {
+                        let left = all.saturating_sub(done);
+                        let text = if left == 0 { "all read".into() } else { format!("{left} to read") };
+                        d.child(if on {
+                            progress_on_fill(done, all, ch(10.))
+                        } else {
+                            widgets::progress(done, all, 10.)
                         })
-                        .child(icon(nerd, "\u{ea62}"))
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(theme::TEXT_LIST)
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if exists { theme::bone() } else { theme::mute() })
-                                .when(!exists, |d| d.line_through())
-                                .child(name),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .text_size(theme::TEXT_CONTROL)
-                                .text_color(theme::mute())
-                                .child(if exists { path } else { format!("{path} · missing").into() }),
-                        )
-                        .child(
-                            div()
-                                .id(("recent-remove", i))
-                                .flex_none()
-                                .w(px(22.))
-                                .h(px(22.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(theme::RADIUS)
-                                .text_color(theme::mute())
-                                .when(exists, |d| d.invisible().group_hover("recent", |s| s.visible()))
-                                .hover(|s| s.bg(theme::slate()).text_color(theme::bone()))
-                                .cursor_pointer()
-                                .tooltip(|_, cx| cx.new(|_| super::widgets::Tip("Remove from Recent")).into())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.persisted.recents.retain(|r| r != &remove_p);
-                                    this.persisted.save();
-                                    cx.notify();
-                                }))
-                                .child(if nerd { "\u{ea76}" } else { "✕" }),
-                        )
-                }),
-            )
-        });
-
-        let learn = div()
-            .flex()
-            .items_center()
-            .gap(px(4.))
-            .child(link("learn-keys", "Keyboard Shortcuts").on_click(cx.listener(|this, _, _, cx| {
-                this.shortcuts_open = true;
-                cx.notify();
-            })))
-            .child(div().text_size(theme::TEXT_CONTROL).text_color(theme::faint()).child("·"))
-            .child(link("learn-views", "PR Merge vs Compare View").on_click(cx.listener(|this, _, _, cx| {
-                this.info_open = true;
-                cx.notify();
-            })));
-
+                        .child(div().w(ch(12.)).flex_none().flex().justify_end().text_color(quiet).child(text))
+                    })
+                    .into_any_element()
+            }))
+            .child(on_top().text_color(if in_list { theme::frost() } else { theme::body() }).child("go on"));
+        let actions =
+            div().w_full().flex().gap(px(12.)).children(ACTIONS.into_iter().enumerate().map(|(i, (_, key, words))| {
+                let on = list + i == self.start_sel;
+                item(list + i, key.into(), cx)
+                    .flex_1()
+                    .h(px(if small { 40. } else { 44. }))
+                    .border_1()
+                    .border_color(if on { theme::frost() } else { theme::line() })
+                    .child(words)
+            }));
+        let gap = px(if small { 24. } else { 44. });
         div()
             .id("start-page")
-            .size_full()
+            .flex_1()
+            .min_h_0()
             .overflow_y_scroll()
-            .bg(theme::void())
             .flex()
             .flex_col()
-            .items_center()
-            .justify_center()
-            .py(px(40.))
+            .px(px(16.))
+            .py(px(12.))
             .child(
+                // Auto margins centre it, and keep the top reachable when it is taller than the window.
                 div()
+                    .m_auto()
+                    .flex_none()
+                    .w_full()
+                    .max_w(px(720.))
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(36.))
-                    .child(brand)
+                    .gap(gap)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .child(app_icon(if small { 64. } else { 96. }))
+                            .child(
+                                div()
+                                    .mt(px(if small { 8. } else { 16. }))
+                                    .text_size(px(28.))
+                                    .line_height(px(36.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme::bone())
+                                    .child("Kerf"),
+                            )
+                            .child(div().mt(px(4.)).child("the cut between two branches, or any two texts")),
+                    )
                     .when_some(self.repo_error.clone(), |d, e| {
                         d.child(
                             div()
-                                .w(px(628.))
-                                .px(px(12.))
+                                .px(theme::PAD)
                                 .py(px(8.))
-                                .rounded(theme::RADIUS)
-                                .bg(theme::del_bg())
                                 .border_1()
-                                .border_color(theme::del_emph())
-                                .text_size(theme::TEXT_CONTROL)
+                                .border_color(theme::del_fg())
                                 .text_color(theme::del_fg())
                                 .child(e),
                         )
                     })
-                    .child(actions)
-                    .children(recent)
-                    .child(learn),
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(20.))
+                            .when(list > 0, |d| d.child(recent))
+                            .child(actions),
+                    ),
             )
+            .into_any_element()
+    }
+
+    /// Two files or typed texts in the list.
+    fn compare_line(
+        &self,
+        n: usize,
+        it: &StartItem,
+        line: Stateful<Div>,
+        row_h: gpui::Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let on = n == self.start_sel;
+        let quiet = if on { theme::on() } else { theme::mute() };
+        let accent = if on { theme::on() } else { theme::frost() };
+        let warn = if on { theme::on() } else { theme::mod_fg() };
+        // (icon, what it is, where, how it ended, its colour, tooltip, tooltip of the cross)
+        let (pic, main, what, end, end_color, tip, cross, gone) = match it {
+            StartItem::Pair(l, r) => {
+                let open = self.compare_of(l, r).and_then(|id| self.editors.get(&id));
+                let gone = !l.exists() || !r.exists();
+                let edited = open.is_some_and(|p| p.facts.edited != [false, false]);
+                let (ln, rn, lf, rf) = (file_name(l), file_name(r), folder(l), folder(r));
+                let main = if ln == rn { vec![ln] } else { vec![ln, rn] };
+                let what = if lf == rf { vec![lf] } else { vec![lf, rf] };
+                let changes =
+                    self.persisted.pairs.iter().find(|p| p.left == *l && p.right == *r).and_then(|p| p.changes);
+                let (end, color) = match (gone, edited, changes) {
+                    (_, true, _) => ("edited here".into(), warn),
+                    (true, ..) => ("not found".into(), quiet),
+                    (_, _, Some(0)) => ("no difference".into(), quiet),
+                    (_, _, Some(c)) => (widgets::plural(c, "change"), quiet),
+                    _ => (String::new(), quiet),
+                };
+                let tip = format!("{} → {}", tilde(&l.display().to_string()), tilde(&r.display().to_string()));
+                let cross = "Take it off this list. The files stay as they are";
+                ("file-diff", main, what, end, color, tip, cross, gone && !edited)
+            }
+            StartItem::Text(id) => {
+                let snippet = self.editors.get(id).map(|p| p.facts.snippet.clone()).unwrap_or_default();
+                let tip = "Typed text is only in memory, never on disk. It is gone when you close Kerf";
+                let what = if snippet.is_empty() { vec![] } else { vec![format!("\"{snippet}\"")] };
+                let main = match self.compare_names(*id) {
+                    [Some(l), Some(r)] if l != r => vec![l, r],
+                    [Some(one), None] | [None, Some(one)] => vec![one],
+                    _ => vec!["two texts".into()],
+                };
+                let end = "until you close Kerf".to_string();
+                ("text", main, what, end, quiet, tip.into(), "Throw this text away", false)
+            }
+            _ => return div().into_any_element(),
+        };
+        let remove = it.clone();
+        line.h(row_h)
+            .group("recent")
+            .tooltip(move |_, cx| cx.new(|_| widgets::Tip(tip.clone().into())).into())
+            .child(icon(pic, accent))
+            .child(
+                pieces(main)
+                    .flex_none()
+                    .max_w(px(360.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .when(gone, |d| d.text_color(quiet)),
+            )
+            .child(pieces(what).flex_1().min_w_0().text_color(quiet))
+            .child(forget_link(n, cross, on, gone).on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.start_forget(&remove, cx);
+            })))
+            .child(div().flex_none().text_color(end_color).child(end))
             .into_any_element()
     }
 
     // ───────────────────────────── repository switcher ─────────────────────────────
 
     pub fn open_repo_menu(&mut self, cx: &mut Context<Self>) {
+        self.close_overlays();
         self.repo_menu_open = true;
+        self.sheet_scroll = Default::default();
         self.repo_query.clear();
         // Preselect the first repo that isn't the current one.
         self.repo_sel = self
@@ -287,230 +429,6 @@ impl Kerf {
         }
     }
 
-    /// Titlebar repository switcher: search, recents with avatars, footer actions.
-    pub fn render_repo_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.repo_menu_open {
-            return None;
-        }
-        let nerd = self.nerd();
-        let items = self.repo_menu_items();
-        let sel = self.repo_sel.min(items.len().saturating_sub(1));
-        let recents: Vec<(usize, std::path::PathBuf)> = items
-            .iter()
-            .enumerate()
-            .filter_map(|(i, it)| match it {
-                RepoItem::Recent(p) => Some((i, p.clone())),
-                _ => None,
-            })
-            .collect();
-        let actions: Vec<(usize, RepoItem)> = items
-            .iter()
-            .enumerate()
-            .filter(|(_, it)| !matches!(it, RepoItem::Recent(_)))
-            .map(|(i, it)| (i, it.clone()))
-            .collect();
-
-        let row = |i: usize, active: bool| {
-            div()
-                .id(("repo-item", i))
-                .mx(px(6.))
-                .px(px(8.))
-                .h(px(40.))
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .rounded(px(6.))
-                .cursor_pointer()
-                .when(active, |d| d.bg(theme::slate()))
-                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                    if *hovered && this.repo_sel != i {
-                        this.repo_sel = i;
-                        cx.notify();
-                    }
-                }))
-        };
-
-        let search = div()
-            .h(px(40.))
-            .mx(px(6.))
-            .mt(px(6.))
-            .px(px(10.))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .rounded(px(6.))
-            .bg(theme::abyss())
-            .border_1()
-            .border_color(theme::line_hi())
-            .text_size(theme::TEXT_LIST)
-            .child(div().text_color(theme::mute()).child(if nerd { "\u{ea6d}" } else { "⌕" }))
-            .when(self.repo_query.is_empty(), |d| {
-                d.child(div().text_color(theme::mute()).child("Search repositories…"))
-            })
-            .when(!self.repo_query.is_empty(), |d| {
-                d.child(div().text_color(theme::bone()).child(self.repo_query.clone()))
-            })
-            .child(div().w(px(1.)).h(px(16.)).bg(theme::frost()));
-
-        let list =
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .py(px(6.))
-                .when(recents.is_empty(), |d| {
-                    d.child(
-                        div().px(px(16.)).py(px(10.)).text_size(theme::TEXT_CONTROL).text_color(theme::mute()).child(
-                            if self.repo_query.is_empty() { "No recent repositories yet" } else { "No matches" },
-                        ),
-                    )
-                })
-                .children(recents.into_iter().map(|(i, p)| {
-                    let exists = p.exists();
-                    let current = self.repo_path.as_ref() == Some(&p);
-                    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                    let path = tilde(&p.parent().map(|x| x.display().to_string()).unwrap_or_default());
-                    let open_p = p.clone();
-                    let remove_p = p.clone();
-                    row(i, i == sel)
-                        .group("repo-row")
-                        .when(!exists, |d| d.opacity(0.55))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.activate_repo_item(RepoItem::Recent(open_p.clone()), cx)
-                        }))
-                        .child(avatar(&name))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .items_baseline()
-                                .gap(px(8.))
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_size(theme::TEXT_LIST)
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme::bone())
-                                        .when(!exists, |d| d.line_through())
-                                        .child(name),
-                                )
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .whitespace_nowrap()
-                                        .text_size(theme::TEXT_CONTROL)
-                                        .text_color(theme::mute())
-                                        .child(if exists { path } else { "missing".into() }),
-                                ),
-                        )
-                        .when(current, |d| {
-                            d.child(
-                                div()
-                                    .flex_none()
-                                    .text_size(theme::TEXT_LIST)
-                                    .text_color(theme::frost())
-                                    .child(if nerd { "\u{eab2}" } else { "✓" }),
-                            )
-                        })
-                        .when(!current, |d| {
-                            d.child(
-                                div()
-                                    .id(SharedString::from(format!("repo-remove-{i}")))
-                                    .flex_none()
-                                    .w(px(22.))
-                                    .h(px(22.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(theme::RADIUS)
-                                    .text_color(theme::mute())
-                                    .invisible()
-                                    .group_hover("repo-row", |s| s.visible())
-                                    .hover(|s| s.bg(theme::line_hi()).text_color(theme::bone()))
-                                    .tooltip(|_, cx| cx.new(|_| super::widgets::Tip("Remove from Recent")).into())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.persisted.recents.retain(|r| r != &remove_p);
-                                        this.persisted.save();
-                                        cx.notify();
-                                    }))
-                                    .child(if nerd { "\u{ea76}" } else { "✕" }),
-                            )
-                        })
-                }));
-
-        let footer = div().flex().flex_col().gap(px(2.)).py(px(6.)).border_t_1().border_color(theme::line()).children(
-            actions.into_iter().map(|(i, item)| {
-                let (glyph, label, danger) = match item {
-                    RepoItem::Browse => ("\u{ea83}", "Open Folder…", false),
-                    _ => ("\u{ea76}", "Close Repository", true),
-                };
-                let it = item.clone();
-                row(i, i == sel)
-                    .h(px(32.))
-                    .on_click(cx.listener(move |this, _, _, cx| this.activate_repo_item(it.clone(), cx)))
-                    .child(div().w(px(24.)).flex().justify_center().text_color(theme::mute()).child(if nerd {
-                        glyph
-                    } else {
-                        "›"
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(theme::TEXT_LIST)
-                            .text_color(if danger { theme::del_fg() } else { theme::body() })
-                            .child(label),
-                    )
-                    .when(matches!(item, RepoItem::Browse), |d| {
-                        d.child(
-                            div()
-                                .text_size(theme::TEXT_CONTROL)
-                                .text_color(theme::mute())
-                                .child(super::widgets::keys("⌘O")),
-                        )
-                    })
-            }),
-        );
-
-        let left = if cfg!(target_os = "macos") { 76. } else { 8. };
-        Some(
-            div()
-                .id("repo-menu-backdrop")
-                // Modal: swallow mouse + wheel so the view behind never scrolls or reacts.
-                .occlude()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .on_click(cx.listener(|this, _, _, cx| this.close_repo_menu(cx)))
-                .child(
-                    div()
-                        .id("repo-menu")
-                        .absolute()
-                        .top(theme::TITLEBAR_H + px(6.))
-                        .left(px(left))
-                        .w(px(440.))
-                        .max_h(px(520.))
-                        .overflow_y_scroll()
-                        .flex()
-                        .flex_col()
-                        .bg(theme::crypt())
-                        .border_1()
-                        .border_color(theme::line_hi())
-                        .rounded(px(10.))
-                        .shadow_lg()
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(search)
-                        .child(list)
-                        .child(footer),
-                )
-                .into_any_element(),
-        )
-    }
-
     /// Leaves git mode: back to the start page (plain-diff tabs stay open).
     pub fn close_repo(&mut self, cx: &mut Context<Self>) {
         self.repo_path = None;
@@ -520,19 +438,24 @@ impl Kerf {
         self.commits = Default::default();
         self.base = None;
         self.compare = None;
+        self.home = None;
+        self.folders = Default::default();
+        self.reading = false;
         self.range = super::app::RangeState::Idle;
-        self.rows.clear();
-        self.selected = None;
+        self.view_commit = None;
+        self.focus_mode = false;
+        self.find = Default::default();
+        self.read.clear();
+        self.rebuild_rows();
         self.persisted.last_repo = None;
         self.persisted.save();
-        // Keep plain-diff tabs; git tabs belong to the closed repo.
+        // Compares stay; the other tabs belong to the closed repository.
         let active_scratch = self.active_scratch().map(|s| s.id);
         self.tabs.retain(|t| t.target.scratch.is_some());
         self.active_tab = None;
         self.diff = super::app::DiffState::Empty;
         let idx = active_scratch
-            .and_then(|id| self.tabs.iter().position(|t| t.target.scratch.as_ref().is_some_and(|s| s.id == id)))
-            .or_else(|| self.tabs.len().checked_sub(1));
+            .and_then(|id| self.tabs.iter().position(|t| t.target.scratch.as_ref().is_some_and(|s| s.id == id)));
         if let Some(i) = idx {
             self.activate_tab(i, cx);
         }
@@ -543,31 +466,34 @@ impl Kerf {
 /// A row in the repository switcher.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RepoItem {
-    Recent(std::path::PathBuf),
+    Recent(PathBuf),
     Browse,
     Close,
 }
 
-/// Letter tile for a repository: first letter on a tint picked from the name.
-fn avatar(name: &str) -> Div {
-    let tints =
-        [theme::frost(), theme::add_fg(), theme::mod_fg(), theme::del_fg(), theme::syn_type(), theme::syn_attr()];
-    let h = name.bytes().fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize));
-    let tint = tints[h % tints.len()];
-    let letter = name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
-    div()
-        .w(px(26.))
-        .h(px(26.))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(6.))
-        .bg(tint.opacity(0.16))
-        .border_1()
-        .border_color(tint.opacity(0.35))
-        .text_size(theme::TEXT_LIST)
-        .font_weight(FontWeight::BOLD)
-        .text_color(tint)
-        .child(letter)
+/// One or two names with the arrow between them. A long one gives way, so the other stays visible.
+fn pieces(names: Vec<String>) -> Div {
+    let mut d = div().flex().gap(px(8.)).min_w_0().overflow_hidden();
+    for (i, name) in names.into_iter().enumerate() {
+        let mut part = el().child(one(name.clone()));
+        part.style().flex_shrink = Some(if name.chars().count() > 12 { 1. } else { 0. });
+        d = d.when(i > 0, |d| d.child(div().flex_none().child("─▸"))).child(part);
+    }
+    d
+}
+
+fn forget_link(n: usize, tip: &'static str, on: bool, always: bool) -> Stateful<Div> {
+    link_on(("forget", n), "✕", tip, on)
+        .px(px(6.))
+        .text_color(if on { theme::on() } else { theme::mute() })
+        .when(!always && !on, |d| d.invisible().group_hover("recent", |s| s.visible()))
+}
+
+/// Full commit hashes are for git; people read seven letters.
+fn short(name: &str) -> &str {
+    if name.len() == 40 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+        &name[..7]
+    } else {
+        name
+    }
 }

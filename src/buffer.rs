@@ -125,9 +125,9 @@ impl Buffer {
         let mut out = String::new();
         let first = &self.lines[s.row];
         out.push_str(&first[byte_at(first, s.col)..]);
-        for r in s.row + 1..e.row {
+        for line in &self.lines[s.row + 1..e.row] {
             out.push('\n');
-            out.push_str(&self.lines[r]);
+            out.push_str(line);
         }
         out.push('\n');
         let last = &self.lines[e.row];

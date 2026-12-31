@@ -45,7 +45,7 @@ impl Fixture {
 }
 
 fn spec(base: &str, compare: &str) -> RangeSpec {
-    RangeSpec { base: base.into(), compare: compare.into(), mode: RangeMode::PrMerge }
+    RangeSpec { base: base.into(), compare: compare.into(), mode: RangeMode::PrMerge, ..Default::default() }
 }
 
 /// main: A ─ B(main)        feature: A ─ C ─ D(feature)
@@ -391,4 +391,349 @@ fn generated_paths() {
     assert!(is_generated_path("static/app.min.js"));
     assert!(is_generated_path("pkg/dist/index.js"));
     assert!(!is_generated_path("src/main.rs"));
+}
+
+/// Large changes are counted on several threads: every file must keep its own numbers.
+#[test]
+fn many_files_get_the_same_counts_as_git() {
+    let f = Fixture::new();
+    f.write("keep.txt", "x\n");
+    f.commit("A");
+    f.git(&["checkout", "-q", "-b", "work"]);
+    for i in 0..(PARALLEL_FILES + 37) {
+        f.write(&format!("d{}/f{i:03}.txt", i % 9), &"line\n".repeat(i + 1));
+    }
+    f.write("bin.dat", "a\0b\0c");
+    f.commit("B");
+    let repo = f.repo();
+    let changes = repo.changes(repo.compare(&spec("main", "work")).unwrap().source).unwrap();
+    let ours: Vec<String> = changes
+        .iter()
+        .map(|c| match (c.additions, c.deletions) {
+            (Some(a), Some(d)) => format!("{a}\t{d}\t{}", c.path),
+            _ => format!("-\t-\t{}", c.path),
+        })
+        .collect();
+    let mut git: Vec<String> = f.git(&["diff", "--numstat", "main...work"]).lines().map(str::to_string).collect();
+    git.sort_by(|a, b| a.rsplit('\t').next().cmp(&b.rsplit('\t').next()));
+    assert_eq!(ours, git);
+}
+
+// ───────────────────────────── not committed ─────────────────────────────
+
+use super::work::{is_work, Part, Why, HEAD, MANY, WORK};
+
+fn work_spec(base: &str, part: Part) -> RangeSpec {
+    RangeSpec { base: base.into(), compare: WORK.into(), part, ..Default::default() }
+}
+
+fn names(r: &Repo, s: &RangeSpec) -> Vec<String> {
+    let c = r.compare(s).unwrap();
+    r.changes(c.source).unwrap().iter().map(|c| format!("{} {}", c.status.glyph(), c.path)).collect()
+}
+
+/// Every file below `.git` with its contents.
+fn inside(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    for e in fs::read_dir(dir).unwrap().flatten() {
+        match e.path() {
+            p if p.is_dir() => out.extend(inside(&p)),
+            p => out.push((p.clone(), fs::read(&p).unwrap())),
+        }
+    }
+    out.sort();
+    out
+}
+
+fn dirty() -> Fixture {
+    let f = diverged();
+    f.git(&["checkout", "-q", "feature"]);
+    f.write("README.md", "hello there\n");
+    f.git(&["add", "README.md"]);
+    f.write("src/lib.rs", "fn a() {}\nfn b3() {}\nfn c() {}\n");
+    f.write("notes/today.md", "one\ntwo\n");
+    fs::remove_file(f.path().join("src/new.rs")).unwrap();
+    f
+}
+
+#[test]
+fn uncommitted_files_are_compared_and_git_is_left_alone() {
+    let f = dirty();
+    let before = inside(&f.path().join(".git"));
+    let r = f.repo();
+    let all = work_spec(HEAD, Part::All);
+    assert_eq!(names(&r, &all), ["M README.md", "A notes/today.md", "M src/lib.rs", "D src/new.rs"]);
+    assert_eq!(names(&r, &work_spec(HEAD, Part::Staged)), ["M README.md"]);
+    assert_eq!(names(&r, &work_spec(HEAD, Part::Unstaged)), ["A notes/today.md", "M src/lib.rs", "D src/new.rs"]);
+    let cmp = r.compare(&all).unwrap();
+    assert!(!cmp.identical());
+    assert!(cmp.work.as_ref().unwrap().staged.contains("README.md"));
+    // Another handle, as every task of the app has its own, reads the same.
+    let other = f.repo();
+    let changes = other.changes(cmp.source).unwrap();
+    let lib = changes.iter().find(|c| c.path == "src/lib.rs").unwrap();
+    assert_eq!((lib.additions, lib.deletions), (Some(1), Some(1)));
+    let fd = f.repo().file_diff(lib, DiffOptions::default()).unwrap();
+    assert!(fd.lines.iter().any(|l| fd.line_text(l) == "fn b3() {}"));
+    assert_eq!(inside(&f.path().join(".git")), before, "nothing in .git was created or changed");
+}
+
+#[test]
+fn a_folder_can_be_compared_with_another_branch() {
+    let f = dirty();
+    let r = f.repo();
+    // Everything since main: what the branch committed and what is not committed yet.
+    let c = r.compare(&work_spec("main", Part::All)).unwrap();
+    assert_eq!(c.ahead.len(), 2);
+    assert_eq!(names(&r, &work_spec("main", Part::All)), ["M README.md", "A notes/today.md", "M src/lib.rs"]);
+}
+
+#[test]
+fn the_state_changes_with_a_file_and_contents_survive_a_commit() {
+    let f = dirty();
+    let r = f.repo();
+    let (n, _, was) = r.work_state(&[]).unwrap();
+    assert_eq!(n, 4);
+    assert_eq!(r.work_state(&[]).unwrap().2, was, "nothing changed");
+    let blob = |r: &Repo, s: &RangeSpec| {
+        let c = r.compare(s).unwrap();
+        r.changes(c.source).unwrap().into_iter().find(|c| c.path == "src/lib.rs").unwrap().new_oid
+    };
+    let saved = blob(&r, &work_spec(HEAD, Part::All));
+    let refs = r.refs_state();
+    f.commit("E: all of it");
+    let r = f.repo();
+    assert_ne!(r.refs_state(), refs);
+    assert_eq!(r.work_state(&[]).unwrap().0, 0);
+    assert!(names(&r, &work_spec(HEAD, Part::All)).is_empty());
+    assert_eq!(blob(&r, &spec("main", "feature")), saved, "a mark on it stays");
+    f.write("src/lib.rs", "fn a() {}\n");
+    assert_ne!(r.work_state(&[]).unwrap().2, was);
+}
+
+#[test]
+fn windows_line_endings_are_not_a_change() {
+    let f = Fixture::new();
+    f.write("a.txt", "one\ntwo\n");
+    f.commit("A");
+    f.git(&["config", "core.autocrlf", "true"]);
+    f.write("a.txt", "one\r\nthree\r\n");
+    let r = f.repo();
+    let c = r.compare(&work_spec(HEAD, Part::All)).unwrap();
+    let list = r.changes(c.source).unwrap();
+    assert_eq!((list[0].additions, list[0].deletions), (Some(1), Some(1)), "only the line that changed");
+}
+
+#[test]
+fn a_huge_new_folder_stays_closed_until_it_is_opened() {
+    let f = diverged();
+    for i in 0..=MANY {
+        f.write(&format!("photos/{i}.txt"), "x\n");
+    }
+    f.write("photo.txt", "x\n");
+    f.write(".gitignore", "secret/\n");
+    f.write("secret/key.txt", "x\n");
+    let r = f.repo();
+    let mut s = work_spec(HEAD, Part::All);
+    let c = r.compare(&s).unwrap();
+    let asides = &c.work.as_ref().unwrap().asides;
+    assert_eq!((asides[0].path.as_str(), asides[0].files, asides[0].why), ("photos/", MANY + 1, Why::Many));
+    assert_eq!(names(&r, &s), ["A .gitignore", "A photo.txt"]);
+    s.opened.push("photos/".into());
+    assert_eq!(names(&r, &s).len(), MANY + 3);
+}
+
+#[test]
+fn a_conflict_shows_the_file_as_it_is_on_disk() {
+    let f = Fixture::new();
+    f.write("a.txt", "one\n");
+    f.commit("A");
+    f.git(&["checkout", "-q", "-b", "other"]);
+    f.write("a.txt", "two\n");
+    f.commit("B");
+    f.git(&["checkout", "-q", "main"]);
+    f.write("a.txt", "three\n");
+    f.commit("C");
+    let _ = Command::new("git")
+        .args(["-c", "user.name=T", "-c", "user.email=t@example.com", "merge", "other"])
+        .current_dir(f.path())
+        .output();
+    let r = f.repo();
+    assert_eq!(names(&r, &work_spec(HEAD, Part::All)), ["M a.txt"]);
+}
+
+#[test]
+fn every_worktree_is_a_folder_of_its_own() {
+    let f = diverged();
+    let other = TempDir::new().unwrap();
+    let dir = other.path().join("summer");
+    f.git(&["checkout", "-q", "main"]);
+    f.git(&["worktree", "add", "-q", dir.to_str().unwrap(), "feature"]);
+    fs::write(dir.join("README.md"), "summer\n").unwrap();
+    f.write("mine.txt", "x\n");
+    let r = f.repo();
+    let folders: Vec<_> = r.folders(&[]).into_iter().map(|f| f.0).collect();
+    assert_eq!(folders.len(), 2);
+    assert_eq!((folders[0].name.as_str(), folders[0].files), (WORK, 1));
+    assert_eq!(
+        (folders[1].title.as_str(), folders[1].branch.as_deref(), folders[1].files),
+        ("summer", Some("feature"), 1)
+    );
+    assert!(is_work(&folders[1].name));
+    let s = RangeSpec { base: HEAD.into(), compare: folders[1].name.clone(), ..Default::default() };
+    assert_eq!(names(&r, &s), ["M README.md"], "compared with its own last commit");
+    // From inside the worktree the first folder is found too.
+    let back: Vec<_> = Repo::open(&dir).unwrap().folders(&[]).into_iter().map(|f| f.0).collect();
+    assert_eq!((back.len(), back[0].files, back[1].files), (2, 1, 1));
+}
+
+/// What git itself says, with every new file on its own.
+fn git_says(dir: &Path) -> Vec<String> {
+    let args = ["-c", "core.quotepath=off", "status", "--porcelain", "-uall", "--no-renames", "-z"];
+    let out = Command::new("git").env("GIT_OPTIONAL_LOCKS", "0").args(args).current_dir(dir).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let mut v: Vec<String> = text.split('\0').filter(|l| l.len() > 3).map(|l| l[3..].to_string()).collect();
+    v.sort();
+    v
+}
+
+fn we_say(dir: &Path) -> Vec<String> {
+    let r = Repo::open(dir).unwrap();
+    // Open every closed folder first.
+    let mut s = work_spec(HEAD, Part::All);
+    let asides = r.compare(&s).unwrap().work.unwrap().asides;
+    s.opened = asides.iter().filter(|a| a.why == Why::Many).map(|a| a.path.clone()).collect();
+    let mut v = r.work_paths(&s.opened).unwrap();
+    v.sort();
+    v
+}
+
+#[test]
+fn a_messy_folder_gives_what_git_status_gives() {
+    let f = Fixture::new();
+    f.write(".gitignore", "*.log\nbuild/\n!keep.log\n/top.txt\ndocs/*.tmp\n");
+    f.write("sub/.gitignore", "secret*\n!secret-ok.txt\n");
+    for p in
+        ["a.txt", "build/tracked.txt", "Bäcker/Brot 1.txt", "x/y/z/deep.txt", "gone/one.txt", "file-to-dir", "same.txt"]
+    {
+        f.write(p, "one\n");
+    }
+    f.git(&["add", "-f", "-A"]);
+    f.git(&["commit", "-qm", "A"]);
+    for p in [
+        "b.log",
+        "keep.log",
+        "top.txt",
+        "sub/top.txt",
+        "sub/secret.txt",
+        "sub/secret-ok.txt",
+        "docs/a.tmp",
+        "docs/in/a.tmp",
+        "build/new.txt",
+        "new dir/deep/ü.txt",
+        "new dir/x.log",
+        "x/y/new.txt",
+        "only/x.log",
+    ] {
+        f.write(p, "new\n");
+    }
+    f.write("Bäcker/Brot 1.txt", "two\n");
+    f.write("build/tracked.txt", "two\n");
+    fs::remove_dir_all(f.path().join("gone")).unwrap();
+    fs::remove_file(f.path().join("file-to-dir")).unwrap();
+    f.write("file-to-dir/inside.txt", "x\n");
+    // Written again as it was: no change.
+    f.write("same.txt", "one\n");
+    // Staged and then put back on disk.
+    f.write("a.txt", "staged\n");
+    f.git(&["add", "a.txt"]);
+    f.write("a.txt", "one\n");
+    assert_eq!(we_say(f.path()), git_says(f.path()));
+    // What the ignore files say is remembered, until they change.
+    f.write("sub/.gitignore", "# nothing\n");
+    assert_eq!(we_say(f.path()), git_says(f.path()));
+}
+
+#[test]
+fn rules_for_line_endings_are_kept() {
+    let f = Fixture::new();
+    f.write(".gitattributes", "*.txt text\n*.bin -text\n");
+    f.write("a.txt", "one\n");
+    f.write("b.bin", "one\r\n");
+    f.commit("A");
+    f.write("a.txt", "one\r\n");
+    f.write("b.bin", "one\n");
+    assert_eq!(we_say(f.path()), ["b.bin"]);
+}
+
+/// The same check on real projects: `KERF_REPOS="C:/a;C:/b" cargo test real_projects -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn real_projects_give_what_git_status_gives() {
+    let list = std::env::var("KERF_REPOS").unwrap_or_default();
+    let mut bad = 0;
+    for (n, dir) in list.split(';').filter(|d| !d.is_empty()).enumerate() {
+        let Ok(r) = Repo::open(Path::new(dir)) else { continue };
+        if r.is_empty() {
+            continue;
+        }
+        let t = std::time::Instant::now();
+        let ours = we_say(Path::new(dir));
+        let (first, t) = (t.elapsed(), std::time::Instant::now());
+        r.work_state(&[]).unwrap();
+        let again = t.elapsed();
+        let git = git_says(Path::new(dir));
+        let more = ours.iter().filter(|p| !git.contains(p)).count();
+        // git lists a file by its size alone; when its contents are as committed it is no change.
+        let same = |p: &&String| {
+            let args = ["diff", "--quiet", "HEAD", "--", p.as_str()];
+            Command::new("git").env("GIT_OPTIONAL_LOCKS", "0").args(args).current_dir(dir).status().unwrap().success()
+        };
+        let new = |p: &&String| {
+            Command::new("git")
+                .args(["ls-files", "--error-unmatch", p.as_str()])
+                .current_dir(dir)
+                .output()
+                .is_ok_and(|o| !o.status.success())
+        };
+        let less = git.iter().filter(|p| !ours.contains(p)).filter(|p| new(p) || !same(p)).count();
+        bad += more + less;
+        println!("#{n}: {} changed, {more} too many, {less} missing, first {first:?}, look again {again:?}", git.len());
+    }
+    assert_eq!(bad, 0);
+}
+
+#[test]
+fn a_file_moved_and_edited_but_not_committed_is_a_rename() {
+    let f = Fixture::new();
+    let text: String = (0..40).map(|i| format!("line {i}\n")).collect();
+    f.write("old.txt", &text);
+    f.commit("A");
+    fs::remove_file(f.path().join("old.txt")).unwrap();
+    f.write("new.txt", &text.replace("line 7\n", "line seven\n"));
+    let r = f.repo();
+    let c = r.compare(&work_spec(HEAD, Part::All)).unwrap();
+    // Read by another handle, as the threads of a large comparison do.
+    let list = f.repo().changes(c.source).unwrap();
+    assert_eq!((list.len(), list[0].status, list[0].old_path.as_deref()), (1, ChangeStatus::Renamed, Some("old.txt")));
+    assert_eq!((list[0].additions, list[0].deletions), (Some(1), Some(1)));
+}
+
+/// Two folders with the same contents, one of them already committed: what is kept in memory for
+/// one must not stand in the way of the other.
+#[test]
+fn two_folders_with_the_same_contents_do_not_mix() {
+    let (a, b) = (dirty(), dirty());
+    b.git(&["add", "-A"]);
+    let all = work_spec(HEAD, Part::All);
+    let first = a.repo().compare(&all).unwrap();
+    b.repo().compare(&all).unwrap();
+    b.commit("E");
+    b.repo().compare(&all).unwrap();
+    // Many other looks in between.
+    for i in 0..12 {
+        b.write("src/lib.rs", &format!("{i}\n"));
+        b.repo().compare(&all).unwrap();
+    }
+    assert_eq!(a.repo().changes(first.source).unwrap().len(), 4);
 }

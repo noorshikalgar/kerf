@@ -1,102 +1,128 @@
-<p align="center">
-  <img src="assets/icon/kerf-256.png" width="112" alt="Kerf icon">
-</p>
+<p align="center"><img src="assets/icon/kerf-256.png" width="96" alt=""></p>
 
 <h1 align="center">Kerf</h1>
 
+<p align="center"><b>Read what changed.</b><br>
+A small, fast desktop app for reading diffs. Built in Rust for Windows, macOS and Linux.</p>
+
 <p align="center">
-  <b>The cut between two branches — or any two texts.</b><br>
-  A fast, native, keyboard-first diff tool built in Rust on <a href="https://www.gpui.rs/">GPUI</a> (Zed's GPU UI framework).
+  <a href="https://noorshikalgar.github.io/kerf/"><b>Try it in your browser</b></a> ·
+  <a href="https://github.com/noorshikalgar/kerf/releases/latest"><b>Download</b></a> ·
+  <a href="#keys">Keys</a> ·
+  <a href="#build-it-yourself">Build it yourself</a>
 </p>
 
----
+<p align="center"><img src="docs/kerf.gif" width="900" alt="Kerf: pick a project, see the files that changed, read the red and green lines, mark files as read, search, and compare two pasted texts"></p>
 
-> **Kerf** /kɜːf/ — the slit a saw blade leaves behind. The icon is exactly that: two sides, offset by their difference, cut apart by a hairline.
+Your editor writes the code and git keeps it. Kerf shows you what is different. That is the whole job: it never commits, pushes or changes a file in your project.
 
-## What it does
+## What you can compare
 
-**Git branch diffs** (read-only — Kerf never writes to your repo)
-- Open any local repo (`kerf <path>`, ⌘O, the titlebar switcher, or Recent)
-- Pick **Base** and **Compare**: branches, remotes, tags, **any commit** (SHA prefix, message search, or `HEAD~3`)
-- **PR Merge View** (`base...compare`) — only what compare adds, like a GitHub PR · **Compare View** (`base..compare`) — full tip-to-tip difference. Press **?** in the app for a visual explainer
-- **Files** tab (tree / list, search, rename %, viewed ticks) and **Commits** tab (ahead / behind, set any commit as base / compare with `b` / `c`)
-- Unified or split, word-level highlights, syntax colour, fixed gutters, horizontal scroll, **wrap**, draggable split divider, change minimap, **tabs**
-- Built for big diffs: background work, virtualized rows, 100k-line file in ~150 ms, 20 MB gate, lockfiles collapsed
+| | |
+|---|---|
+| **Two branches** | also tags, remote branches, and any commit by its number, its message or `HEAD~3` |
+| **Work you have not committed** | press `U`. Staged and not staged, in this folder or in any other worktree of the project |
+| **Two files** | `kerf old.txt new.txt`, or drop them on the window. No git needed |
+| **Two texts** | copy the old one, `Ctrl+V`, copy the new one, `Ctrl+V` |
 
-**Plain diffs** (no git needed)
-- **New Diff** — a live side-by-side diff editor (like Meld / VS Code's diff editor): type or paste on both sides, the diff updates as you type, filler rows keep lines aligned, one scroll moves both sides
-- **Compare Files** or `kerf a.txt b.txt` — the same editable view for two files. Nothing is written to disk
+## What makes reading easier
 
-**Everything else**
-- Multiple windows (⌘⇧N) · start page · **4 themes**: Black Metal, Gruvbox Dark, Gruvbox Light, Everforest Light (soft, not bright white) · JetBrains Mono
-- Every shortcut in one place: click **Shortcuts** in the status bar
+- **Your place is kept.** Mark a file as read with `x`. If it changes later, Kerf asks for it again, and `v` shows only what is new.
+- **It follows your work.** Save, commit or switch a branch, and the screen is up to date by itself.
+- **Only the code.** `F` hides everything else. Every other part of the window can be hidden too, with `,`.
+- **Find in every changed file** with `/`, and reach any command or file with `:`.
+- **One column or two**, changed words marked inside the line, syntax colours, long lines wrapped if you like, and a map of all changes at the edge.
+- **Large projects.** 5,000 changed files open in about 2.5 seconds, and a file with 100,000 lines is compared in about 150 milliseconds (measured on our own computers).
+- **Eight themes**, dark and light.
 
 ## Install
 
-Download from [Releases](https://github.com/noorshikalgar/kerf/releases).
+Take the file for your system from the [latest release](https://github.com/noorshikalgar/kerf/releases/latest). Kerf is not signed yet, so Windows and macOS may warn you the first time.
 
-**macOS** (Apple Silicon + Intel): `Kerf-<version>-macos-universal.zip` → unzip → move **Kerf.app** to Applications. The app is ad-hoc signed, not notarized, so the first launch needs right-click → **Open**, or:
+**Windows** (64-bit)
+1. Unzip `Kerf-…-windows-x86_64.zip` and start `kerf.exe`.
+2. If Windows shows a blue warning, choose **More info**, then **Run anyway**.
 
-```bash
-xattr -dr com.apple.quarantine /Applications/Kerf.app
-```
+**macOS** (Apple Silicon and Intel)
+1. Unzip `Kerf-…-macos-universal.zip` and move **Kerf.app** to Applications.
+2. The first time, right-click it and choose **Open**. If macOS still refuses:
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/Kerf.app
+   ```
+3. To start it from a terminal as `kerf`:
+   ```bash
+   ln -sf /Applications/Kerf.app/Contents/MacOS/kerf /usr/local/bin/kerf
+   ```
 
-Optional CLI:
-
-```bash
-ln -sf /Applications/Kerf.app/Contents/MacOS/kerf /usr/local/bin/kerf
-```
-
-**Linux** (x86_64, experimental): `Kerf-<version>-linux-x86_64.tar.gz` → installs to `~/.local` (binary, desktop entry, icons):
-
+**Linux** (x86_64), installs into `~/.local`:
 ```bash
 tar xzf Kerf-*-linux-x86_64.tar.gz && ./Kerf-*/install.sh
 ```
 
-**Windows** (x86_64, experimental): `Kerf-<version>-windows-x86_64.zip` → unzip → run `kerf.exe`. Not code-signed yet: SmartScreen may warn → **More info → Run anyway**.
+The new look of 0.3 was tried by hand on Windows. On macOS and Linux only the automatic tests ran, so please [tell us](https://github.com/noorshikalgar/kerf/issues) if something looks wrong there.
 
-Linux and Windows builds pass the full automated test suite on CI but haven't been visually checked yet — issues welcome. Shortcuts use **Ctrl** where macOS uses **⌘**, and follow each platform's editing conventions (e.g. Ctrl+←/→ by word, Home/End).
+## Start it
 
-## Build from source
+```bash
+kerf .                  # this project
+kerf old.txt new.txt    # two files
+kerf                    # the start page, with what you read last
+```
 
-Requires Rust 1.85+. macOS 12+: GPUI is built with `runtime_shaders`, so the Xcode Metal toolchain is not needed. Linux needs a few system libraries:
+## Keys
+
+Everything also works with the mouse. Press `?` in Kerf for the full list.
+
+| Read | | Compare | |
+|---|---|---|---|
+| `n` `p` | next, previous change | `b` `c` | choose the old side, the new side |
+| `]` `[` | next, previous file | `U` | work not committed yet, and back |
+| `x` | mark as read, go on | `S` | swap the sides |
+| `X` | next file to read | `m` | what counts as a change |
+| `u` | undo the last mark | `t` `d` | two texts, two files |
+| `v` | only what is new | | |
+
+| Look | | Go | |
+|---|---|---|---|
+| `F` | only the code | `/` | find in the changes |
+| `s` | one column or two | `f` | filter the files |
+| `z` | wrap long lines | `:` | any command or file |
+| `e` | all lines of the file | `Ctrl+P` | another project |
+| `,` | parts and colours | `q` | start page |
+
+On macOS use `⌘` where this page says `Ctrl`.
+
+## What Kerf does not do
+
+It is not a git client and not a merge tool: no commits, no pull requests, no solving of conflicts. It can not compare two folders yet.
+
+## Build it yourself
+
+You need Rust 1.88 or newer. On macOS 12 or newer, Xcode's Metal tools are not needed. On Linux, install these first:
 
 ```bash
 sudo apt install gcc g++ pkg-config libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev libvulkan-dev libzstd-dev libssl-dev
 ```
 
 ```bash
-cargo run --release -- ~/path/to/repo
+cargo run --release -- path/to/project
 ```
 
-```bash
-cargo run --release -- old.txt new.txt
-```
-
-Package like the release does: `scripts/bundle-macos.sh` (Kerf.app + zip), `scripts/bundle-linux.sh` (tar.gz), `scripts/bundle-windows.ps1` (zip).
-
-## Tests
+Tests, and the speed measurements:
 
 ```bash
 cargo test
-```
-
-```bash
 cargo test --release --test perf -- --ignored --nocapture
 ```
 
-## Icon
+`scripts/` makes the same packages as a release. How the code is built up is in [docs/04-architecture.md](docs/04-architecture.md), how to work on it in [docs/05-workflow.md](docs/05-workflow.md). The page is in [`site/`](site/), plain HTML with no build step.
 
-The mark lives in [`assets/icon/`](assets/icon/): `kerf.svg` is the master, and `examples/icon.rs` renders every macOS size into an iconset (the hairline is re-drawn thicker at 16 and 32 px so the cut stays visible).
+Kerf draws its window with [GPUI](https://www.gpui.rs/), the library made for the Zed editor. The icons are from [Lucide](https://lucide.dev).
 
-```bash
-cargo run --example icon
-```
+## The name
 
-## Docs
-
-Planning and design docs are in [`docs/`](docs/): PRD, UI/UX PRD, style guide (Black Metal), architecture, workflow.
+A kerf is the thin cut a saw leaves behind. The icon is that: two sides, a little apart, with the cut between them.
 
 ## License
 
-MIT
+[MIT](LICENSE)

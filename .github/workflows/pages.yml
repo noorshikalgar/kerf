@@ -1,0 +1,30 @@
+name: Page
+
+# Puts site/ on GitHub Pages. A release starts it, so the page and the app go out together.
+# Start it by hand (Run workflow, branch main) after a change to the page alone.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+
+jobs:
+  page:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.put.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: put
+        uses: actions/deploy-pages@v4
