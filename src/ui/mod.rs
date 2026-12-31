@@ -1,20 +1,31 @@
 //! GPUI front-end. One window, one root view (`Kerf`).
 
 mod app;
+mod args;
+mod compare;
 mod diff_view;
 mod editor;
+mod find;
+mod frame;
+mod icons;
 mod info;
-mod picker;
+mod message;
+mod one_line;
+mod review;
 mod scratch;
 mod scrollbar;
+mod sheet;
 mod shortcuts;
 mod sidebar;
 mod state;
-mod themes;
+mod view_list;
 mod welcome;
 mod widgets;
+mod work;
 
 pub use app::Kerf;
+pub use args::launch;
+pub use icons::Assets;
 
 /// What the app opens on start.
 pub enum Launch {
@@ -25,6 +36,10 @@ pub enum Launch {
     Repo(PathBuf),
     /// `kerf a.txt b.txt` — plain diff of two files.
     Files(PathBuf, PathBuf),
+    /// One file, or two of which one is not there.
+    Named([Option<PathBuf>; 2], Option<scratch::Missing>),
+    /// Start page, with something to say.
+    Say(String),
 }
 
 use gpui::{
@@ -37,14 +52,38 @@ actions!(
     kerf,
     [
         OpenRepo,
+        SwitchRepo,
         Refresh,
         PickBase,
         PickCompare,
         Swap,
         ToggleMode,
+        ToggleWork,
         FilesTab,
         CommitsTab,
+        BoxFiles,
+        BoxCommits,
+        BoxDiff,
         ToggleSidebar,
+        ToggleFocus,
+        ToggleReviewed,
+        ToggleMessage,
+        MessageDown,
+        ToggleMap,
+        ToggleNumbers,
+        ToggleKeys,
+        ToggleOrder,
+        OpenView,
+        OpenCommand,
+        OpenFind,
+        OtherSide,
+        ConfirmBack,
+        MarkRead,
+        NextUnread,
+        UndoRead,
+        OnlyNew,
+        AllLines,
+        StartPage,
         Quit,
         Up,
         Down,
@@ -63,6 +102,8 @@ actions!(
         CopyItem,
         SetBase,
         SetCompare,
+        TypeOld,
+        TypeNew,
         CloseTab,
         NextTab,
         PrevTab,
@@ -72,6 +113,10 @@ actions!(
         Paste,
         ShowShortcuts,
         NewWindow,
+        ThemeAmber,
+        ThemeKerf,
+        ThemePhosphor,
+        ThemeIce,
         ThemeBlackMetal,
         ThemeGruvboxDark,
         ThemeGruvboxLight,
@@ -88,11 +133,17 @@ actions!(
 /// App-wide bindings are scoped to the root view's contexts. A binding with *no* context
 /// matches at the deepest level in gpui and would override the editor's Enter / arrows / ⌘V;
 /// scoped, the editor's (deeper) `KerfEditor` bindings win while it has focus.
-const ROOT: &str = "Kerf || KerfInput";
+const ROOT: &str = "Kerf || KerfInput || KerfStart || KerfCompare";
 /// Single-key app shortcuts (j k n p s w …): only while no text input is active *and* no
 /// editor is in the focus path (`!` checks the whole context stack, so this holds even on
 /// the first frame after focus moves into an editor).
 const LETTERS: &str = "Kerf && !KerfEditor";
+/// The start page has its own few letters.
+const START: &str = "KerfStart && !KerfEditor";
+/// Two files or texts, while no text has the keyboard. The keys of the review are not there.
+const COMPARE: &str = "KerfCompare && !KerfEditor";
+/// Typing in one of our own fields (filter, find, a list), not in a text editor.
+const FIELD: &str = "KerfInput && !KerfEditor";
 
 /// All app-level key bindings.
 fn app_bindings() -> Vec<KeyBinding> {
@@ -112,6 +163,7 @@ fn app_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("secondary-shift-[", PrevTab, Some(ROOT)),
         KeyBinding::new("ctrl-tab", NextTab, Some(ROOT)),
         KeyBinding::new("ctrl-shift-tab", PrevTab, Some(ROOT)),
+        KeyBinding::new("secondary-p", SwitchRepo, Some(ROOT)),
         KeyBinding::new("f1", ShowInfo, Some(ROOT)),
         KeyBinding::new("secondary-n", NewDiff, Some(ROOT)),
         KeyBinding::new("alt-secondary-n", CompareFiles, Some(ROOT)),
@@ -119,6 +171,7 @@ fn app_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("secondary-shift-w", CloseWindow, Some(ROOT)),
         KeyBinding::new("secondary-v", Paste, Some(ROOT)),
         KeyBinding::new("secondary-/", ShowShortcuts, Some(ROOT)),
+        KeyBinding::new("secondary-f", OpenFind, Some(ROOT)),
         // Navigation works in both normal and text-input mode.
         KeyBinding::new("up", Up, Some(ROOT)),
         KeyBinding::new("down", Down, Some(ROOT)),
@@ -138,13 +191,85 @@ fn app_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("s", ToggleSplit, Some(LETTERS)),
         KeyBinding::new("w", ToggleWhitespace, Some(LETTERS)),
         KeyBinding::new("z", ToggleWrap, Some(LETTERS)),
-        KeyBinding::new("t", ToggleTree, Some(LETTERS)),
         KeyBinding::new("y", CopyItem, Some(LETTERS)),
         KeyBinding::new("b", SetBase, Some(LETTERS)),
         KeyBinding::new("c", SetCompare, Some(LETTERS)),
-        KeyBinding::new("?", ShowInfo, Some(LETTERS)),
-        KeyBinding::new("shift-/", ShowInfo, Some(LETTERS)),
-        KeyBinding::new("/", FocusFilter, Some(LETTERS)),
+        KeyBinding::new("x", MarkRead, Some(LETTERS)),
+        KeyBinding::new("shift-x", NextUnread, Some(LETTERS)),
+        KeyBinding::new("u", UndoRead, Some(LETTERS)),
+        KeyBinding::new("v", OnlyNew, Some(LETTERS)),
+        KeyBinding::new("e", AllLines, Some(LETTERS)),
+        KeyBinding::new("m", ToggleMode, Some(LETTERS)),
+        KeyBinding::new("shift-u", ToggleWork, Some(LETTERS)),
+        KeyBinding::new("shift-s", Swap, Some(LETTERS)),
+        KeyBinding::new("o", ToggleOrder, Some(LETTERS)),
+        KeyBinding::new("1", BoxFiles, Some(LETTERS)),
+        KeyBinding::new("2", BoxCommits, Some(LETTERS)),
+        KeyBinding::new("3", BoxDiff, Some(LETTERS)),
+        KeyBinding::new("shift-f", ToggleFocus, Some(LETTERS)),
+        KeyBinding::new("shift-h", ToggleReviewed, Some(LETTERS)),
+        KeyBinding::new("i", ToggleMessage, Some(LETTERS)),
+        KeyBinding::new("shift-i", MessageDown, Some(LETTERS)),
+        KeyBinding::new("\\", ToggleSidebar, Some(LETTERS)),
+        KeyBinding::new(".", ToggleTree, Some(LETTERS)),
+        KeyBinding::new(",", OpenView, Some(LETTERS)),
+        KeyBinding::new("t", NewDiff, Some(LETTERS)),
+        KeyBinding::new("q", StartPage, Some(LETTERS)),
+        KeyBinding::new("f", FocusFilter, Some(LETTERS)),
+        KeyBinding::new("/", OpenFind, Some(LETTERS)),
+        // Some keyboards report the character, others the key with Shift.
+        KeyBinding::new(":", OpenCommand, Some(LETTERS)),
+        KeyBinding::new("shift-;", OpenCommand, Some(LETTERS)),
+        KeyBinding::new("?", ShowShortcuts, Some(LETTERS)),
+        KeyBinding::new("shift-/", ShowShortcuts, Some(LETTERS)),
+        KeyBinding::new("o", OpenRepo, Some(START)),
+        KeyBinding::new("t", NewDiff, Some(START)),
+        KeyBinding::new("d", CompareFiles, Some(START)),
+        KeyBinding::new("q", StartPage, Some(START)),
+        KeyBinding::new("j", Down, Some(START)),
+        KeyBinding::new("k", Up, Some(START)),
+        KeyBinding::new("left", Left, Some(START)),
+        KeyBinding::new("right", Right, Some(START)),
+        KeyBinding::new(",", OpenView, Some(START)),
+        KeyBinding::new(":", OpenCommand, Some(START)),
+        KeyBinding::new("shift-;", OpenCommand, Some(START)),
+        KeyBinding::new("?", ShowShortcuts, Some(START)),
+        KeyBinding::new("shift-/", ShowShortcuts, Some(START)),
+        KeyBinding::new("u", UndoRead, Some(START)),
+        KeyBinding::new("n", NextHunk, Some(COMPARE)),
+        KeyBinding::new("p", PrevHunk, Some(COMPARE)),
+        KeyBinding::new("b", SetBase, Some(COMPARE)),
+        KeyBinding::new("c", SetCompare, Some(COMPARE)),
+        KeyBinding::new("shift-s", Swap, Some(COMPARE)),
+        KeyBinding::new("w", ToggleWhitespace, Some(COMPARE)),
+        KeyBinding::new("z", ToggleWrap, Some(COMPARE)),
+        KeyBinding::new("e", AllLines, Some(COMPARE)),
+        KeyBinding::new("/", OpenFind, Some(COMPARE)),
+        KeyBinding::new("shift-enter", ConfirmBack, Some(COMPARE)),
+        KeyBinding::new("r", Refresh, Some(COMPARE)),
+        KeyBinding::new("1", TypeOld, Some(COMPARE)),
+        KeyBinding::new("2", TypeNew, Some(COMPARE)),
+        KeyBinding::new("t", NewDiff, Some(COMPARE)),
+        KeyBinding::new("d", CompareFiles, Some(COMPARE)),
+        KeyBinding::new("]", NextTab, Some(COMPARE)),
+        KeyBinding::new("[", PrevTab, Some(COMPARE)),
+        KeyBinding::new("k", Up, Some(COMPARE)),
+        KeyBinding::new("j", Down, Some(COMPARE)),
+        KeyBinding::new("pageup", PageUp, Some(COMPARE)),
+        KeyBinding::new("pagedown", PageDown, Some(COMPARE)),
+        KeyBinding::new("space", PageDown, Some(COMPARE)),
+        KeyBinding::new("shift-space", PageUp, Some(COMPARE)),
+        KeyBinding::new("g", Top, Some(COMPARE)),
+        KeyBinding::new("shift-g", Bottom, Some(COMPARE)),
+        KeyBinding::new("q", StartPage, Some(COMPARE)),
+        KeyBinding::new(",", OpenView, Some(COMPARE)),
+        KeyBinding::new(":", OpenCommand, Some(COMPARE)),
+        KeyBinding::new("shift-;", OpenCommand, Some(COMPARE)),
+        KeyBinding::new("?", ShowShortcuts, Some(COMPARE)),
+        KeyBinding::new("shift-/", ShowShortcuts, Some(COMPARE)),
+        KeyBinding::new("shift-enter", ConfirmBack, Some(FIELD)),
+        KeyBinding::new("shift-enter", ConfirmBack, Some(LETTERS)),
+        KeyBinding::new("tab", OtherSide, Some(FIELD)),
         KeyBinding::new("pageup", PageUp, Some(LETTERS)),
         KeyBinding::new("pagedown", PageDown, Some(LETTERS)),
         KeyBinding::new("space", PageDown, Some(LETTERS)),
@@ -202,18 +327,25 @@ fn set_menus(cx: &mut App) {
         Menu {
             name: "View".into(),
             items: vec![
-                MenuItem::action("Toggle Sidebar", ToggleSidebar),
+                MenuItem::action("Focus", ToggleFocus),
+                MenuItem::action("Parts and Colours…", OpenView),
+                MenuItem::action("Side Panel", ToggleSidebar),
                 MenuItem::action("Split / Unified", ToggleSplit),
                 MenuItem::action("Wrap Lines", ToggleWrap),
                 MenuItem::action("Ignore Whitespace", ToggleWhitespace),
                 MenuItem::separator(),
+                MenuItem::action("Theme: Amber", ThemeAmber),
+                MenuItem::action("Theme: Kerf", ThemeKerf),
+                MenuItem::action("Theme: Phosphor", ThemePhosphor),
+                MenuItem::action("Theme: Ice", ThemeIce),
                 MenuItem::action("Theme: Black Metal", ThemeBlackMetal),
                 MenuItem::action("Theme: Gruvbox Dark", ThemeGruvboxDark),
                 MenuItem::action("Theme: Gruvbox Light", ThemeGruvboxLight),
                 MenuItem::action("Theme: Everforest Light", ThemeEverforestLight),
                 MenuItem::separator(),
-                MenuItem::action("PR Merge / Compare View", ToggleMode),
-                MenuItem::action("How the Views Differ", ShowInfo),
+                MenuItem::action("Not Committed Yet", ToggleWork),
+                MenuItem::action("Since They Split / Tip to Tip", ToggleMode),
+                MenuItem::action("What Counts as a Change", ShowInfo),
             ],
         },
     ]);
@@ -230,10 +362,11 @@ pub fn open_window(cx: &mut App, launch: Launch) {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             // macOS: our own titlebar under transparent chrome, traffic lights inset.
             // Linux: ask for server decorations; where the compositor refuses (e.g. GNOME
-            // Wayland) the titlebar draws its own window controls. Windows: native frame.
+            // Wayland) the titlebar draws its own window controls. Windows: our top row is the title bar;
+            // Windows still moves, snaps and resizes the window.
             titlebar: Some(TitlebarOptions {
                 title: Some("Kerf".into()),
-                appears_transparent: cfg!(target_os = "macos"),
+                appears_transparent: cfg!(any(target_os = "macos", windows)),
                 traffic_light_position: cfg!(target_os = "macos").then(|| point(px(12.), px(10.))),
             }),
             window_decorations: Some(gpui::WindowDecorations::Server),
@@ -297,6 +430,11 @@ mod tests {
         assert_eq!(resolve("j", &["KerfInput"]), "");
         // Even if the root still says "Kerf" (focus just moved), an editor in the stack wins.
         assert_eq!(resolve("h", &["Kerf", "KerfEditor"]), "");
+        // Two files or texts have their own keys, and none of the review's.
+        assert_eq!(resolve("n", &["KerfCompare"]), "kerf::NextHunk");
+        assert_eq!(resolve("r", &["KerfCompare"]), "kerf::Refresh");
+        assert_eq!(resolve("x", &["KerfCompare"]), "");
+        assert_eq!(resolve("n", &["KerfCompare", "KerfEditor"]), "");
     }
 }
 

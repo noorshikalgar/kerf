@@ -1,5 +1,6 @@
 //! Plain data types produced by the git layer. UI-free and `Send`.
 
+use super::work::{Part, Work};
 use git2::Oid;
 use std::ops::Range;
 use std::sync::Arc;
@@ -58,11 +59,17 @@ impl RangeMode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RangeSpec {
     pub base: String,
     pub compare: String,
     pub mode: RangeMode,
+    /// Only when the last commit is compared with a folder.
+    pub part: Part,
+    /// Then the commits listed are those since this name.
+    pub since: Option<String>,
+    /// Large new folders the user opened.
+    pub opened: Vec<String>,
 }
 
 /// Two trees to diff. `old` is `None` for a root commit.
@@ -107,6 +114,8 @@ pub struct Comparison {
     /// Commits in base, not in compare (newest first).
     pub behind: Vec<CommitInfo>,
     pub source: DiffSource,
+    /// Set when the new side is a folder; `compare` is then its last commit.
+    pub work: Option<Work>,
 }
 
 impl Comparison {
@@ -114,7 +123,7 @@ impl Comparison {
         self.merge_base.is_none()
     }
     pub fn identical(&self) -> bool {
-        self.base == self.compare
+        self.base == self.compare && self.work.is_none()
     }
 }
 

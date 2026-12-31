@@ -7,23 +7,28 @@
 | Git | `git2` (libgit2), `default-features = false` | Merge-base, revwalk, tree-to-tree diff, rename detection; no OpenSSL (local only) |
 | Syntax | `syntect` (default-fancy off, onig-free `regex-fancy`) | Mature grammars, per-line incremental state |
 | Diff (intra-line) | `similar` | Word/char-level diff for changed line pairs |
-| State | `serde` + `serde_json` in `~/Library/Application Support/kerf/state.json` | Recents, last range, toggles |
+| State | `serde` + `serde_json` in `state.json` in the settings folder of the system | Recents, last range, toggles |
 
 ## Modules (deep modules, thin seams)
 ```
-kerf/
-  src/
-    main.rs          – boot: fonts, theme, window, CLI arg
-    theme.rs         – ALL colour/size tokens (03-style.md). No literals elsewhere.
-    git/             – pure, UI-free, fully unit-tested
-      mod.rs         – Repo facade: open, refs, range, changes, commit list, file diff
-      model.rs       – RefInfo, RangeSpec, RangeSummary, Change, CommitInfo, FileDiff, Hunk, Line
-    diff/            – render model: rows for unified/split, gaps, intra-line spans, highlight
-    ui/
-      app.rs         – root view: layout, key bindings, async job orchestration
-      sidebar.rs     – repo section, range bar, tabs, lists
-      picker.rs      – fuzzy ref picker popover
-      diff_view.rs   – virtualized diff renderer
+src/
+  main.rs            start: fonts, theme, window, what the command line means
+  theme.rs           every colour, one palette per theme
+  git/               no UI, tested on real temporary projects
+    mod.rs model.rs  open, branches, ranges, commits, the diff of a file
+    work.rs disk.rs  what is not committed, read from disk
+  diff.rs align.rs   rows for one column and two, changed words
+  highlight.rs       syntax colours
+  text_file.rs       reading any text file: encodings, line ends
+  ui/
+    app.rs           the window: state, keys, work in the background
+    frame.rs         top row, boxes, bottom bar
+    sidebar.rs       files and commits
+    diff_view.rs     the diff
+    review.rs        marks: read, changed since
+    sheet.rs find.rs choosing a side, finding, commands
+    compare.rs editor.rs scratch.rs   two files, two texts
+    work.rs          following the disk
 ```
 The `git` module is the one test seam: a temp repo is built with `git2` in tests; every scenario in PRD §6–7 that doesn't need pixels is asserted there.
 
@@ -42,3 +47,5 @@ The `git` module is the one test seam: a temp repo is built with `git2` in tests
 
 ## Read-only guarantee
 Kerf never calls anything that writes refs, index or working tree.
+
+What is not committed (`src/git/work.rs`, `src/git/disk.rs`) becomes git objects in memory only, so it is compared, searched and marked like a commit. `disk.rs` finds changed files itself: libgit2's status looks up line-ending rules per changed file at every look (22 s for 5,000 files, 0.07 s here). `real_projects_give_what_git_status_gives` checks it against `git status` on real repositories.

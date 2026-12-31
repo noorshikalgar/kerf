@@ -1,33 +1,59 @@
 //! Read-only git facade. Everything the UI needs from a repository goes through `Repo`.
 //! Nothing here writes refs, the index or the working tree.
 
+mod disk;
 pub mod model;
+pub mod work;
 
 pub use model::*;
 
 use anyhow::{anyhow, bail, Context as _, Result};
 use git2::{BranchType, Delta, DiffFindOptions, ObjectType, Oid, Patch, Repository, Sort};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::Mutex;
 
 /// Max commits listed per direction; protects the UI from pathological histories.
 pub const MAX_COMMITS: usize = 20_000;
 /// Per-file blob size above which +/- stats are skipped in the change list.
 pub const STATS_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Is it binary, and (added, removed) lines.
+type LineStats = (bool, Option<(u32, u32)>);
+
+/// From this many files on, line counts are worked out on several threads.
+const PARALLEL_FILES: usize = 200;
+
 pub struct Repo {
     repo: Repository,
     root: PathBuf,
+    /// New objects of this handle go to memory (see `work.rs`).
+    memory: Cell<bool>,
+    file_rules: Cell<Option<disk::Rules>>,
+    open_folders: RefCell<Vec<String>>,
 }
+
+impl From<Repository> for Repo {
+    fn from(repo: Repository) -> Self {
+        let root = repo.workdir().unwrap_or_else(|| repo.path()).to_path_buf();
+        let root = root.canonicalize().unwrap_or(root);
+        Self { repo, root, memory: Cell::new(false), file_rules: Cell::new(None), open_folders: Default::default() }
+    }
+}
+
+/// Counts of files seen before: reading a comparison again only counts what is new.
+static COUNTED: Mutex<Option<Counted>> = Mutex::new(None);
+
+type Counted = HashMap<(Oid, Oid, Vec<u8>), LineStats>;
 
 impl Repo {
     /// Opens the repository containing `path` (walks up to find the root).
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let repo = Repository::discover(path).map_err(|_| anyhow!("Not a Git repository: {}", path.display()))?;
-        let root = repo.workdir().unwrap_or_else(|| repo.path()).to_path_buf();
-        let root = root.canonicalize().unwrap_or(root);
-        Ok(Self { repo, root })
+        Ok(repo.into())
     }
 
     pub fn root(&self) -> &Path {
@@ -133,6 +159,12 @@ impl Repo {
     }
 
     pub fn compare(&self, spec: &RangeSpec) -> Result<Comparison> {
+        if work::is_work(&spec.compare) {
+            return match work::work_folder(&spec.compare) {
+                Some(other) => Repo::open(other)?.compare_work(spec),
+                None => self.compare_work(spec),
+            };
+        }
         let base = self.resolve(&spec.base)?;
         let compare = self.resolve(&spec.compare)?;
         let merge_base = self.repo.merge_base(base, compare).ok();
@@ -153,6 +185,7 @@ impl Repo {
             ahead: self.commits_between(compare, base)?,
             behind: self.commits_between(base, compare)?,
             source,
+            work: None,
         })
     }
 
@@ -206,16 +239,107 @@ impl Repo {
         Ok(DiffSource { old, new: c.tree_id() })
     }
 
-    /// Changed files between two trees, with rename detection and per-file stats.
-    pub fn changes(&self, src: DiffSource) -> Result<Vec<Change>> {
+    fn tree_diff(&self, src: DiffSource) -> Result<git2::Diff<'_>> {
+        src.old.into_iter().chain([src.new]).for_each(|id| self.bring(id));
         let old_tree = src.old.map(|o| self.repo.find_tree(o)).transpose()?;
         let new_tree = self.repo.find_tree(src.new)?;
         let mut opts = git2::DiffOptions::new();
         opts.context_lines(0).include_typechange(true);
         let mut diff = self.repo.diff_tree_to_tree(old_tree.as_ref(), Some(&new_tree), Some(&mut opts))?;
+        // To find renames, the contents of files that came and went are compared.
+        let gone = diff.deltas().any(|d| d.status() == Delta::Deleted);
+        if gone && diff.deltas().any(|d| d.status() == Delta::Added) {
+            for d in diff.deltas().filter(|d| matches!(d.status(), Delta::Added | Delta::Deleted)) {
+                [d.old_file().id(), d.new_file().id()].into_iter().for_each(|id| self.bring(id));
+            }
+        }
         let mut find = DiffFindOptions::new();
         find.renames(true).copies(false).rename_limit(2000);
         diff.find_similar(Some(&mut find))?;
+        Ok(diff)
+    }
+
+    /// Is it binary, and lines added / removed, for every file of `diff`. This is nearly all the
+    /// time a large comparison takes (libgit2 looks up attributes per file), so large ones are
+    /// shared out over a few threads, each with its own handle.
+    fn all_line_stats(&self, src: DiffSource, diff: &git2::Diff) -> Vec<LineStats> {
+        let n = diff.deltas().len();
+        let threads = std::thread::available_parallelism().map(|t| t.get() / 2).unwrap_or(1).clamp(1, 8);
+        let part = |repo: &Repo, diff: &git2::Diff, range: std::ops::Range<usize>| -> Vec<LineStats> {
+            range.map(|i| repo.line_stats(diff, i)).collect()
+        };
+        if n < PARALLEL_FILES || threads == 1 {
+            return part(self, diff, 0..n);
+        }
+        let (path, size) = (self.repo.path().to_path_buf(), n.div_ceil(threads));
+        std::thread::scope(|s| {
+            let jobs: Vec<_> = (0..n)
+                .step_by(size)
+                .map(|from| {
+                    let (path, range) = (path.clone(), from..(from + size).min(n));
+                    let job = s.spawn({
+                        let range = range.clone();
+                        move || {
+                            let repo = Repo::from(Repository::open(path).ok()?);
+                            let diff = repo.tree_diff(src).ok()?;
+                            (diff.deltas().len() == n).then(|| part(&repo, &diff, range))
+                        }
+                    });
+                    (range, job)
+                })
+                .collect();
+            // A thread that could not open the repository: do its part here.
+            jobs.into_iter()
+                .flat_map(|(range, job)| job.join().ok().flatten().unwrap_or_else(|| part(self, diff, range)))
+                .collect()
+        })
+    }
+
+    fn line_stats(&self, diff: &git2::Diff, idx: usize) -> LineStats {
+        let Some(delta) = diff.get_delta(idx) else { return (false, None) };
+        let path = delta.new_file().path_bytes().map(<[u8]>::to_vec).unwrap_or_default();
+        let key = (delta.old_file().id(), delta.new_file().id(), path);
+        if let Some(s) = COUNTED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().get(&key) {
+            return *s;
+        }
+        let stats = self.count_lines(diff, idx, &delta);
+        let mut all = COUNTED.lock().unwrap_or_else(|e| e.into_inner());
+        let all = all.get_or_insert_default();
+        if all.len() > 200_000 {
+            all.clear();
+        }
+        all.insert(key, stats);
+        stats
+    }
+
+    fn count_lines(&self, diff: &git2::Diff, idx: usize, delta: &git2::DiffDelta) -> LineStats {
+        let big = |id: Oid| nonzero(id).is_some_and(|o| self.blob_size(o) > STATS_MAX_BYTES);
+        if big(delta.old_file().id()) || big(delta.new_file().id()) {
+            return (false, None);
+        }
+        let (old, new) = (delta.old_file().id(), delta.new_file().id());
+        // Without `.gitattributes` there is nothing to look up per file, which is what takes long.
+        let quick = !self.has_rules() && !self.is_module(delta);
+        let texts = quick.then(|| Some((self.bytes_of(old)?, self.bytes_of(new)?))).flatten();
+        let mut opts = git2::DiffOptions::new();
+        opts.context_lines(0);
+        let patch = match &texts {
+            Some((a, b)) => Patch::from_buffers(a, None, b, None, Some(&mut opts)).ok(),
+            None => {
+                [old, new].into_iter().for_each(|id| self.bring(id));
+                Patch::from_diff(diff, idx).ok().flatten()
+            }
+        };
+        let Some(patch) = patch else { return (false, None) };
+        let binary = patch.delta().flags().is_binary();
+        let lines = patch.line_stats().ok().filter(|_| !binary).map(|(_, a, d)| (a as u32, d as u32));
+        (binary, lines)
+    }
+
+    /// Changed files between two trees, with rename detection and per-file stats.
+    pub fn changes(&self, src: DiffSource) -> Result<Vec<Change>> {
+        let diff = self.tree_diff(src)?;
+        let stats = self.all_line_stats(src, &diff);
 
         let mut out = Vec::with_capacity(diff.deltas().len());
         for (idx, delta) in diff.deltas().enumerate() {
@@ -243,17 +367,12 @@ impl Repo {
 
             let old_size = old_oid.filter(|_| !is_sub).map(|o| self.blob_size(o)).unwrap_or(0);
             let new_size = new_oid.filter(|_| !is_sub).map(|o| self.blob_size(o)).unwrap_or(0);
-            let mut binary = delta.flags().is_binary();
-            let (mut additions, mut deletions) = (None, None);
+            let (mut binary, mut additions, mut deletions) = (delta.flags().is_binary(), None, None);
             if !is_sub && old_size.max(new_size) <= STATS_MAX_BYTES {
-                if let Ok(Some(patch)) = Patch::from_diff(&diff, idx) {
-                    binary |= patch.delta().flags().is_binary();
-                    if !binary {
-                        if let Ok((_, a, d)) = patch.line_stats() {
-                            additions = Some(a as u32);
-                            deletions = Some(d as u32);
-                        }
-                    }
+                let (bin, lines) = stats[idx];
+                binary |= bin;
+                if let Some((a, d)) = lines.filter(|_| !binary) {
+                    (additions, deletions) = (Some(a), Some(d));
                 }
             }
 
@@ -276,7 +395,22 @@ impl Repo {
         Ok(out)
     }
 
+    fn is_module(&self, delta: &git2::DiffDelta) -> bool {
+        [delta.old_file().mode(), delta.new_file().mode()].contains(&git2::FileMode::Commit)
+    }
+
+    /// Contents of a blob; nothing for a side that does not exist.
+    fn bytes_of(&self, id: Oid) -> Option<Arc<[u8]>> {
+        if id.is_zero() {
+            return Some(Arc::from([]));
+        }
+        work::in_mind(id).or_else(|| self.repo.find_blob(id).ok().map(|b| Arc::from(b.content())))
+    }
+
     fn blob_size(&self, oid: Oid) -> u64 {
+        if let Some(data) = work::in_mind(oid) {
+            return data.len() as u64;
+        }
         self.repo.odb().and_then(|odb| odb.read_header(oid)).map(|(size, _)| size as u64).unwrap_or(0)
     }
 
@@ -307,6 +441,7 @@ impl Repo {
             return Ok(fd);
         }
 
+        change.old_oid.into_iter().chain(change.new_oid).for_each(|id| self.bring(id));
         let old_blob = change.old_oid.map(|o| self.repo.find_blob(o)).transpose()?;
         let new_blob = change.new_oid.map(|o| self.repo.find_blob(o)).transpose()?;
         let old_bytes: &[u8] = old_blob.as_ref().map(|b| b.content()).unwrap_or(&[]);
