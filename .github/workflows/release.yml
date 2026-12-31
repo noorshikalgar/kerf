@@ -33,6 +33,7 @@ jobs:
         run: |
           version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
           test "v${version}" = "${GITHUB_REF_NAME}" || { echo "tag ${GITHUB_REF_NAME} != Cargo.toml v${version}"; exit 1; }
+          grep -q "download/v${version}/Kerf-${version}-windows" site/index.html || { echo "site/index.html links to another version"; exit 1; }
 
       - name: Linux system libraries
         if: runner.os == 'Linux'
@@ -77,7 +78,12 @@ jobs:
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: write
     steps:
+      - uses: actions/checkout@v5
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -95,18 +101,10 @@ jobs:
             dist/Kerf-*
             dist/SHA256SUMS.txt
           generate_release_notes: true
-          body: |
-            ## Install
+          body_path: .github/release-notes.md
 
-            **macOS** — download `Kerf-*-macos-universal.zip`, unzip, move **Kerf.app** to Applications.
-            Ad-hoc signed (not notarized): first launch right-click → **Open**, or
-            `xattr -dr com.apple.quarantine /Applications/Kerf.app`
-
-            **Linux (experimental)** — download `Kerf-*-linux-x86_64.tar.gz`, then
-            `tar xzf Kerf-*-linux-x86_64.tar.gz && ./Kerf-*/install.sh` (installs to `~/.local`).
-
-            **Windows (experimental)** — download `Kerf-*-windows-x86_64.zip`, unzip, run `kerf.exe`.
-            Not code-signed: SmartScreen may warn → **More info → Run anyway**.
-
-            Linux and Windows builds pass the full automated test suite but have not been
-            visually checked yet — please report anything that looks off.
+      # The page names this version, so it goes out right after the files are there.
+      - name: Page
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run pages.yml --ref main

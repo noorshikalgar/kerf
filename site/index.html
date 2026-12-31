@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kerf: read what changed</title>
+<meta name="description" content="A fast, native app for reading diffs. Compare branches, commits, work you have not committed, or any two texts. Free and open source.">
+<meta name="color-scheme" content="dark light">
+<link rel="canonical" href="https://noorshikalgar.github.io/kerf/">
+<meta property="og:title" content="Kerf: read what changed">
+<meta property="og:description" content="A small, fast app for reading diffs. Free and open source.">
+<meta property="og:image" content="https://noorshikalgar.github.io/kerf/card.png">
+<meta property="og:url" content="https://noorshikalgar.github.io/kerf/">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="icon.svg">
+<link rel="preload" href="jetbrains-mono-700.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+<script type="module" src="page.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to the page</a>
+<header>
+  <a class="brand" href="#top" aria-label="Kerf, to the top"><svg viewBox="330 230 364 592" width="17" height="28" aria-hidden="true"><rect class="r" x="340" y="292" width="151" height="398" rx="20"/><rect class="g" x="533" y="361" width="151" height="398" rx="20"/><rect class="i" x="504" y="237" width="16" height="577"/></svg><b>Kerf</b></a>
+  <nav><a href="https://github.com/noorshikalgar/kerf">GitHub</a><a href="#get">Download</a></nav>
+</header>
+
+<main id="main">
+<section class="hero" id="top">
+  <h1 class="pair" data-name="Read what changed">
+    <span class="ln del"><i>-</i><span>Read <em>everything again</em>.</span></span>
+    <span class="ln add"><i>+</i><span>Read <em>what changed</em>.</span></span>
+  </h1>
+  <div class="wrap lead">
+    <p>Kerf is a small, fast app for reading diffs. Open a folder and see what is different: between two branches, two commits, or since your last commit.</p>
+    <p class="acts"><a class="btn" id="dl" href="#get">Download Kerf</a><a class="btn quiet" href="https://github.com/noorshikalgar/kerf">See the code</a></p>
+  </div>
+</section>
+
+<section class="wrap try" aria-labelledby="try">
+  <h2 id="try" class="cap">This one works. <span class="mouse">Click it and use the keys.</span><span class="touch">Tap around in it.</span></h2>
+  <div id="app" tabindex="0" role="application" aria-label="A small working copy of Kerf with a made-up project"></div>
+</section>
+
+<section class="sits wrap" aria-labelledby="sits">
+  <h2 id="sits" class="vh">Where Kerf sits</h2>
+  <div class="ctx"><i></i>Your editor writes it.</div>
+  <div class="ctx"><i></i>Git keeps it.</div>
+  <div class="ctx plus" data-mark="add" data-name="Kerf shows it"><i>+</i>Kerf shows it.</div>
+  <p>That is the whole job. Kerf never commits, pushes or changes a file in your project, so it is safe to leave open next to anything.</p>
+</section>
+
+<section class="part">
+  <h2 class="pair" data-name="Go on where you stopped">
+    <span class="ln del"><i>-</i><span>Start over after every change.</span></span>
+    <span class="ln add"><i>+</i><span>Go on where you stopped.</span></span>
+  </h2>
+  <div class="wrap two">
+    <div>
+      <p>Mark a file as read. If it changes later, Kerf asks for it again and shows you only the new lines.</p>
+      <p>Save, commit or switch a branch, and the screen follows by itself.</p>
+      <p><button class="btn quiet" id="step"></button></p>
+    </div>
+    <div id="again" aria-live="polite"></div>
+  </div>
+</section>
+
+<section class="part">
+  <h2 class="pair" data-name="Paste both">
+    <span class="ln del"><i>-</i><span>Look twice at two texts.</span></span>
+    <span class="ln add"><i>+</i><span>Paste both.</span></span>
+  </h2>
+  <div class="wrap">
+    <p>No project needed. Type in either side. It stays on this page and goes nowhere.</p>
+    <div class="texts">
+      <div class="pane"><label for="ta">before</label><div class="ed"><pre aria-hidden="true"></pre><textarea id="ta" spellcheck="false" autocomplete="off" wrap="off"></textarea></div></div>
+      <div class="pane"><label for="tb">after</label><div class="ed"><pre aria-hidden="true"></pre><textarea id="tb" spellcheck="false" autocomplete="off" wrap="off"></textarea></div></div>
+    </div>
+    <p class="sum" id="sum" role="status"></p>
+  </div>
+</section>
+
+<section class="wrap big" aria-labelledby="big">
+  <h2 id="big">Made for the big ones too</h2>
+  <dl>
+    <div><dt>5,000 changed files</dt><dd>open in about 2.5 seconds</dd></div>
+    <div><dt>one more save after that</dt><dd>on screen in under half a second</dd></div>
+    <div><dt>a file with 100,000 lines</dt><dd>compared in about 150 milliseconds</dd></div>
+  </dl>
+  <p class="note">Measured on our own computers. Yours may be faster or slower.</p>
+</section>
+
+<section class="wrap looks" aria-labelledby="looks">
+  <h2 id="looks">Eight themes. Put one on this page.</h2>
+  <div id="themes" role="group" aria-label="Theme"></div>
+</section>
+
+<section class="part get" id="get">
+  <h2 class="pair" data-name="Get Kerf"><span class="ln add"><i>+</i><span>Get Kerf</span></span></h2>
+  <div class="wrap">
+    <p>Free, open source, no account.</p>
+    <ul class="os">
+      <li data-os="win"><a href="https://github.com/noorshikalgar/kerf/releases/download/v0.3.0/Kerf-0.3.0-windows-x86_64.zip"><b>Windows</b><span>unzip and run kerf.exe</span></a></li>
+      <li data-os="mac"><a href="https://github.com/noorshikalgar/kerf/releases/download/v0.3.0/Kerf-0.3.0-macos-universal.zip"><b>macOS</b><span>Apple Silicon and Intel</span></a></li>
+      <li data-os="linux"><a href="https://github.com/noorshikalgar/kerf/releases/download/v0.3.0/Kerf-0.3.0-linux-x86_64.tar.gz"><b>Linux</b><span>x86_64</span></a></li>
+    </ul>
+    <p class="note">The app is not signed yet, so Windows or macOS may warn you the first time. The <a href="https://github.com/noorshikalgar/kerf#install">readme</a> says what to do. This look was tried by hand on Windows only: if something looks wrong on yours, <a href="https://github.com/noorshikalgar/kerf/issues">tell us</a>.</p>
+    <div class="cmds"><p><code>kerf .</code> reads this folder</p><p><code>kerf old.txt new.txt</code> compares two files</p></div>
+  </div>
+</section>
+</main>
+<footer class="wrap"><p><b>kerf</b>, the thin cut a saw leaves behind.</p><p><a href="https://github.com/noorshikalgar/kerf">GitHub</a></p></footer>
+<nav id="map" aria-label="Changes on this page"></nav>
+</body>
+</html>

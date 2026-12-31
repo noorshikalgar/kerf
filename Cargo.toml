@@ -1,8 +1,8 @@
 [package]
 name = "kerf"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "Fast native Git branch diff viewer"
+description = "A small, fast desktop app for reading diffs"
 license = "MIT"
 repository = "https://github.com/noorshikalgar/kerf"
 
